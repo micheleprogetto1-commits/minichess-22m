@@ -1,0 +1,11 @@
+# Core runtime & MCTS / Web UI (play_hostile.py, bench_elo.py, tournament_arena.py)
+torch
+python-chess
+numpy
+safetensors
+huggingface_hub
+
+# Training, plotting & ONNX export (minichess_loopres.py, export_onnx.py)
+matplotlib
+datasets
+onnx

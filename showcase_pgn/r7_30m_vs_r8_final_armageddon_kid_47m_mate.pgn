@@ -1,0 +1,19 @@
+[Event "MiniChess-22M Round-Robin Arena (Armageddon)"]
+[Site "Local"]
+[Date "2026.12.07"]
+[Round "10.A"]
+[White "MiniChess-minichess_22m_r7_30m"]
+[Black "MiniChess-minichess_22m_r8_final"]
+[Result "0-1"]
+[Opening "King's Indian Defense"]
+[Termination "CHECKMATE"]
+[Simulations "W:3120/B:2400"]
+
+1. d4 Nf6 2. c4 g6 3. Nc3 Bg7 4. e4 d6 5. Be2 O-O 6. Nf3 c5 7. d5 e6 8. O-O Re8
+9. h3 exd5 10. exd5 Ne4 11. Nxe4 Rxe4 12. Bd3 Re8 13. Bg5 Bf6 14. Qd2 Nd7 15.
+Rae1 Rxe1 16. Rxe1 Ne5 17. Bxf6 Nxf3+ 18. gxf3 Qxf6 19. Re8+ Kg7 20. Qe3 b5 21.
+cxb5 Bb7 22. Rxa8 Bxa8 23. Bc4 Qxb2 24. h4 Qc2 25. Qf4 Qd1+ 26. Kg2 Bxd5 27. h5
+Bxc4 28. h6+ Kf8 29. Qxc4 Qd4 30. Qb3 Ke7 31. Qa3 c4 32. Qa6 c3 33. Qb7+ Kf6
+34. Qc8 Kg5 35. Qc7 Kxh6 36. Qxf7 c2 37. Qf8+ Kh5 38. Qc8 Qc5 39. Qh3+ Kg5 40.
+Qxh7 c1=Q 41. Qe7+ Kh5 42. Qh7+ Qh6 43. Qf7 Qhg5+ 44. Kh1 Qxf2 45. Qh7+ Qh6 46.
+f4 Qxh7 47. a3 Qb7# 0-1

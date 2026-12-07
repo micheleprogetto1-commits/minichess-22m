@@ -1,0 +1,43 @@
+# Python environments & caches
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.inductor_cache/
+
+# Datasets & local Stockfish binary
+data_chess/
+data_chess_backup_12m/
+stockfish/
+
+# Model weights, checkpoints & optimizer states (hosted on Hugging Face)
+*.safetensors
+*.onnx
+*.pt
+runs/*/checkpoint*
+runs/*/optimizer*
+
+# Native build artifacts & binaries
+engine_native/build/
+*.exe
+*.dll
+*.lib
+*.obj
+*.pdb
+*.ilk
+
+# Local game logs & scratch PGNs
+games_history/*.pgn
+games_played.pgn
+
+# Explicitly tracked assets, showcase PGNs, native sources & benchmark JSONs
+!showcase_pgn/
+!showcase_pgn/**
+!assets/
+!assets/**
+!engine_native/uci_vocab.txt
+!engine_native/CMakeLists.txt
+!engine_native/chess.hpp
+!engine_native/main.cpp
+!runs/minichess_22m_r8_final/bench_elo_uci5000.json
+!runs/arena_report.json

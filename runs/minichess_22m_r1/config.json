@@ -1,0 +1,6 @@
+{
+  "d_model": 384,
+  "n_layers": 12,
+  "n_heads": 6,
+  "d_ff": 1536
+}

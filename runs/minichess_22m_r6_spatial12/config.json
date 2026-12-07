@@ -1,0 +1,12 @@
+{
+  "arch": "loopres",
+  "d_model": 384,
+  "n_layers": 12,
+  "n_heads": 6,
+  "d_ff": 1536,
+  "n_loops": 1,
+  "residual_window": 1,
+  "spatial_policy": true,
+  "d_head_spatial": 128,
+  "d_loop": 64
+}

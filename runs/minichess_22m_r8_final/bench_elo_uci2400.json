@@ -1,0 +1,203 @@
+{
+  "timestamp": "2026-12-06T23:33:40",
+  "run_name": "minichess_22m_r8_final",
+  "n_loops": null,
+  "engine": "uci",
+  "level": null,
+  "sims": 2400,
+  "batch_size": 64,
+  "backend": "onnx_gpu_uci",
+  "mat_weight": 0.05,
+  "contempt": 0.0,
+  "stockfish_exe": "C:\\progetti-ai\\minichess-22m\\stockfish\\stockfish-windows-x86-64-universal.exe",
+  "sf_time_per_move_s": 0.05,
+  "estimated_elo_mle": 2415.3,
+  "ci95_elo": 219.5,
+  "avg_nps": 7001.0,
+  "total_elapsed_s": 257.2,
+  "tiers": [
+    {
+      "sf_elo": 2400,
+      "games": 4,
+      "wins": 1,
+      "draws": 1,
+      "losses": 2,
+      "score": 1.5,
+      "score_pct": 37.5,
+      "white_score": 1.5,
+      "black_score": 0.0,
+      "perf_elo": 2311.3,
+      "avg_ai_ms": 342.4,
+      "avg_ai_nps": 7009.4,
+      "elapsed_s": 86.5,
+      "details": [
+        {
+          "ai_color": "W",
+          "ai_score": 0.5,
+          "plies": 119,
+          "termination": "THREEFOLD_REPETITION",
+          "avg_ai_ms": 354.4,
+          "avg_ai_nodes": 2400.0,
+          "avg_ai_nps": 6771.7,
+          "game": 1,
+          "opening": "Italian Game"
+        },
+        {
+          "ai_color": "B",
+          "ai_score": 0.0,
+          "plies": 41,
+          "termination": "CHECKMATE",
+          "avg_ai_ms": 365.7,
+          "avg_ai_nodes": 2400.0,
+          "avg_ai_nps": 6561.9,
+          "game": 2,
+          "opening": "Italian Game"
+        },
+        {
+          "ai_color": "W",
+          "ai_score": 1.0,
+          "plies": 151,
+          "termination": "CHECKMATE",
+          "avg_ai_ms": 335.5,
+          "avg_ai_nodes": 2367.0,
+          "avg_ai_nps": 7055.3,
+          "game": 3,
+          "opening": "Queen's Gambit Decl."
+        },
+        {
+          "ai_color": "B",
+          "ai_score": 0.0,
+          "plies": 161,
+          "termination": "CHECKMATE",
+          "avg_ai_ms": 313.8,
+          "avg_ai_nodes": 2400.0,
+          "avg_ai_nps": 7648.8,
+          "game": 4,
+          "opening": "Queen's Gambit Decl."
+        }
+      ]
+    },
+    {
+      "sf_elo": 2550,
+      "games": 4,
+      "wins": 0,
+      "draws": 2,
+      "losses": 2,
+      "score": 1.0,
+      "score_pct": 25.0,
+      "white_score": 0.5,
+      "black_score": 0.5,
+      "perf_elo": 2359.2,
+      "avg_ai_ms": 341.8,
+      "avg_ai_nps": 7112.2,
+      "elapsed_s": 86.0,
+      "details": [
+        {
+          "ai_color": "W",
+          "ai_score": 0.0,
+          "plies": 154,
+          "termination": "CHECKMATE",
+          "avg_ai_ms": 299.5,
+          "avg_ai_nodes": 2400.0,
+          "avg_ai_nps": 8012.4,
+          "game": 1,
+          "opening": "Italian Game"
+        },
+        {
+          "ai_color": "B",
+          "ai_score": 0.5,
+          "plies": 100,
+          "termination": "THREEFOLD_REPETITION",
+          "avg_ai_ms": 404.6,
+          "avg_ai_nodes": 2400.0,
+          "avg_ai_nps": 5931.7,
+          "game": 2,
+          "opening": "Italian Game"
+        },
+        {
+          "ai_color": "W",
+          "ai_score": 0.5,
+          "plies": 160,
+          "termination": "THREEFOLD_REPETITION",
+          "avg_ai_ms": 317.3,
+          "avg_ai_nodes": 2400.0,
+          "avg_ai_nps": 7564.5,
+          "game": 3,
+          "opening": "Queen's Gambit Decl."
+        },
+        {
+          "ai_color": "B",
+          "ai_score": 0.0,
+          "plies": 59,
+          "termination": "CHECKMATE",
+          "avg_ai_ms": 345.8,
+          "avg_ai_nodes": 2400.0,
+          "avg_ai_nps": 6940.1,
+          "game": 4,
+          "opening": "Queen's Gambit Decl."
+        }
+      ]
+    },
+    {
+      "sf_elo": 2700,
+      "games": 4,
+      "wins": 1,
+      "draws": 1,
+      "losses": 2,
+      "score": 1.5,
+      "score_pct": 37.5,
+      "white_score": 1.5,
+      "black_score": 0.0,
+      "perf_elo": 2611.3,
+      "avg_ai_ms": 350.8,
+      "avg_ai_nps": 6881.4,
+      "elapsed_s": 84.4,
+      "details": [
+        {
+          "ai_color": "W",
+          "ai_score": 1.0,
+          "plies": 103,
+          "termination": "CHECKMATE",
+          "avg_ai_ms": 405.2,
+          "avg_ai_nodes": 2351.0,
+          "avg_ai_nps": 5801.8,
+          "game": 1,
+          "opening": "Italian Game"
+        },
+        {
+          "ai_color": "B",
+          "ai_score": 0.0,
+          "plies": 49,
+          "termination": "CHECKMATE",
+          "avg_ai_ms": 316.5,
+          "avg_ai_nodes": 2400.0,
+          "avg_ai_nps": 7582.3,
+          "game": 2,
+          "opening": "Italian Game"
+        },
+        {
+          "ai_color": "W",
+          "ai_score": 0.5,
+          "plies": 117,
+          "termination": "THREEFOLD_REPETITION",
+          "avg_ai_ms": 361.8,
+          "avg_ai_nodes": 2400.0,
+          "avg_ai_nps": 6634.1,
+          "game": 3,
+          "opening": "Queen's Gambit Decl."
+        },
+        {
+          "ai_color": "B",
+          "ai_score": 0.0,
+          "plies": 175,
+          "termination": "CHECKMATE",
+          "avg_ai_ms": 319.7,
+          "avg_ai_nodes": 2400.0,
+          "avg_ai_nps": 7507.4,
+          "game": 4,
+          "opening": "Queen's Gambit Decl."
+        }
+      ]
+    }
+  ]
+}
