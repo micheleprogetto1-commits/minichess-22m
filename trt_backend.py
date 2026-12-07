@@ -113,10 +113,11 @@ def board_material_wp(board: chess.Board) -> float:
 def load_chess_model(
     run_dir: Path | str,
     n_loops_override: int | None = None,
-) -> MiniChessTransformer:
+) -> nn.Module:
     """
     Legge config.json e i pesi safetensors da run_dir (o RUNS_DIR / run_dir):
-    istanzia MiniChessLoopRes se config['arch'] == 'loopres', altrimenti MiniChessTransformer.
+    istanzia MiniChessFormer2D se config['arch'] == 'chessformer2d',
+    MiniChessLoopRes se config['arch'] == 'loopres', altrimenti MiniChessTransformer.
     Se n_loops_override è specificato su arch='loopres', forza il numero di iterazioni del Core.
     """
     run_path = Path(run_dir)
@@ -136,13 +137,18 @@ def load_chess_model(
     if not weights_file.exists():
         raise FileNotFoundError(f"Nessun file pesi trovato in {run_path}")
 
-    if str(cfg.get("arch", "")).lower() == "loopres":
+    arch = str(cfg.get("arch", "")).lower()
+    if arch == "chessformer2d":
+        from minichess_v2 import MiniChessFormer2D
+
+        model: nn.Module = MiniChessFormer2D(**cfg)
+    elif arch == "loopres":
         from minichess_loopres import MiniChessLoopRes
 
         cfg_eff = dict(cfg)
         if n_loops_override is not None:
             cfg_eff["n_loops"] = max(1, int(n_loops_override))
-        model: MiniChessTransformer = MiniChessLoopRes(**cfg_eff)
+        model = MiniChessLoopRes(**cfg_eff)
     else:
         tf_keys = {"d_model", "n_layers", "n_heads", "d_ff"}
         tf_cfg = {k: v for k, v in cfg.items() if k in tf_keys}

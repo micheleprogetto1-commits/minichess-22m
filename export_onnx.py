@@ -60,6 +60,8 @@ def _register_onnx_opset23_symbolics() -> None:
         scale,
         enable_gqa=None,
     ):
+        if attn_mask is not None and attn_mask.type().kind() != "NoneType":
+            return g.op("Attention", query, key, value, attn_mask)
         return g.op("Attention", query, key, value)
 
     torch.onnx.register_custom_op_symbolic("aten::rms_norm", _sym_rms_norm, 23)
@@ -93,6 +95,75 @@ class _OnnxCleanSelfAttention(nn.Module):
         q = self.q_norm(q).to(v.dtype)
         k = self.k_norm(k).to(v.dtype)
         out = F.scaled_dot_product_attention(q, k, v, is_causal=False)
+        return self.proj(out.transpose(1, 2).reshape(-1, SEQ_LEN, self.d_model))
+
+
+class _OnnxCleanChessFormer2DAttention(nn.Module):
+    """
+    Versione ONNX Shape=0 / CUDA-Graph-friendly di ChessFormer2DAttention:
+      - Pre-ripiega il 2D Relative Positional Bias in un tensore costante [1, n_heads, 69, 69] FP16
+      - Usa il proiettore Smolgen condiviso pre-paddato [69*69, smolgen_hidden] eliminando Pad/Shape dinamici
+      - Emette l'operatore nativo ONNX Opset 23 Attention(Q, K, V, attn_mask)
+    """
+
+    def __init__(self, attn: nn.Module):
+        super().__init__()
+        self.n_heads = int(attn.n_heads)
+        self.head_dim = int(attn.head_dim)
+        self.d_model = self.n_heads * self.head_dim
+        self.use_smolgen = bool(attn.use_smolgen)
+        self.smol_per_sq = int(attn.smol_per_sq)
+        self.smolgen_hidden = int(attn.smolgen_hidden)
+
+        self.qkv = attn.qkv
+        self.proj = attn.proj
+        self.q_norm = attn.q_norm
+        self.k_norm = attn.k_norm
+
+        static_rel_bias = (
+            attn.rel_pos_bias[:, attn.rel_pos_idx]
+            .reshape(1, self.n_heads, SEQ_LEN, SEQ_LEN)
+            .detach()
+            .clone()
+        )
+        self.register_buffer("static_rel_bias", static_rel_bias, persistent=False)
+
+        self.smol_compress = attn.smol_compress
+        self.smol_fc1 = attn.smol_fc1
+        self.smol_norm1 = attn.smol_norm1
+        self.smol_fc2 = attn.smol_fc2
+        self.smol_norm2 = attn.smol_norm2
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        padded_smol_weight: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        q, k, v = torch.split(self.qkv(x), self.d_model, dim=-1)
+        q = q.reshape(-1, SEQ_LEN, self.n_heads, self.head_dim).transpose(1, 2)
+        k = k.reshape(-1, SEQ_LEN, self.n_heads, self.head_dim).transpose(1, 2)
+        v = v.reshape(-1, SEQ_LEN, self.n_heads, self.head_dim).transpose(1, 2)
+        q = self.q_norm(q).to(v.dtype)
+        k = self.k_norm(k).to(v.dtype)
+
+        if self.use_smolgen and padded_smol_weight is not None:
+            s = self.smol_compress(x[:, :64]).reshape(-1, 64 * self.smol_per_sq)
+            s = self.smol_norm1(F.silu(self.smol_fc1(s)))
+            s = self.smol_norm2(
+                self.smol_fc2(s).reshape(-1, self.n_heads, self.smolgen_hidden)
+            ).to(v.dtype)
+            attn_bias = (
+                F.linear(s, padded_smol_weight).reshape(
+                    -1, self.n_heads, SEQ_LEN, SEQ_LEN
+                )
+                + self.static_rel_bias
+            )
+        else:
+            attn_bias = self.static_rel_bias
+
+        out = F.scaled_dot_product_attention(
+            q, k, v, attn_mask=attn_bias, is_causal=False
+        )
         return self.proj(out.transpose(1, 2).reshape(-1, SEQ_LEN, self.d_model))
 
 
@@ -205,8 +276,32 @@ def _prepare_onnx_export_model(
 ) -> _OnnxExportEvalModule:
     model_fp16 = copy.deepcopy(base_model).to(device=device, dtype=torch.float16).eval()
 
-    for blk in model_fp16.blocks:
-        blk.attn = _OnnxCleanSelfAttention(blk.attn)
+    is_v2 = str(getattr(model_fp16, "arch", "")).lower() == "chessformer2d"
+    if is_v2:
+        if getattr(model_fp16, "smolgen_proj", None) is not None:
+            smol_w = model_fp16.smolgen_proj.weight.detach()
+            h_dim = smol_w.shape[1]
+            padded_2d = torch.zeros(
+                (SEQ_LEN, SEQ_LEN, h_dim),
+                dtype=smol_w.dtype,
+                device=smol_w.device,
+            )
+            padded_2d[:64, :64, :] = smol_w.reshape(64, 64, h_dim)
+            padded_proj = nn.Linear(h_dim, SEQ_LEN * SEQ_LEN, bias=False).to(
+                device=smol_w.device,
+                dtype=smol_w.dtype,
+            )
+            padded_proj.weight = nn.Parameter(
+                padded_2d.reshape(SEQ_LEN * SEQ_LEN, h_dim),
+                requires_grad=False,
+            )
+            model_fp16.smolgen_proj = padded_proj
+
+        for blk in model_fp16.blocks:
+            blk.attn = _OnnxCleanChessFormer2DAttention(blk.attn)
+    else:
+        for blk in model_fp16.blocks:
+            blk.attn = _OnnxCleanSelfAttention(blk.attn)
 
     if getattr(model_fp16, "spatial_policy", None) is not None:
         model_fp16.spatial_policy = _OnnxSpatialPolicyHead(model_fp16.spatial_policy)
@@ -223,9 +318,12 @@ def _prepare_onnx_export_model(
 
 
 def export_uci_vocab(vocab_path: Path) -> None:
-    vocab_path.parent.mkdir(parents=True, exist_ok=True)
     if len(ID_TO_UCI) != NUM_MOVES:
         raise RuntimeError(f"Vocabolario UCI inatteso: {len(ID_TO_UCI)} != {NUM_MOVES}")
+    if vocab_path.is_file() and vocab_path.read_text(encoding="utf-8").splitlines() == list(ID_TO_UCI):
+        print(f"[VOCAB] Vocabolario UCI già aggiornato ({len(ID_TO_UCI)} mosse): {vocab_path}")
+        return
+    vocab_path.parent.mkdir(parents=True, exist_ok=True)
     vocab_path.write_text("\n".join(ID_TO_UCI) + "\n", encoding="utf-8")
     print(f"[VOCAB] Esportate {len(ID_TO_UCI)} mosse canoniche in: {vocab_path}")
 
@@ -349,6 +447,8 @@ def export_and_verify(
         f"Shape={op_counts.get('Shape', 0)}, RMSNorm={op_counts.get('RMSNormalization', 0)}, "
         f"Attention={op_counts.get('Attention', 0)}) in {time.perf_counter() - t0:.2f}s"
     )
+    if op_counts.get("Shape", 0) != 0:
+        raise AssertionError(f"Trovati nodi Shape dinamici nel grafo ONNX: {op_counts.get('Shape', 0)} != 0")
 
     uci_exe = _find_native_uci_exe()
     fens_64 = _generate_bench_fens(64, seed=2026)
