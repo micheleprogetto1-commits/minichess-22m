@@ -41,3 +41,11 @@ games_played.pgn
 !engine_native/main.cpp
 !runs/minichess_22m_r8_final/bench_elo_uci5000.json
 !runs/arena_report.json
+
+# v2.0 (MiniChessFormer-2D): track only configs + certified benchmark logs (weights stay on Hugging Face)
+runs/minichess_v2_2d_r1/*
+!runs/minichess_v2_2d_r1/bench_elo_uci5000.json
+!runs/minichess_v2_2d_r1/bench_elo_uci5000_2400_2700.json
+!runs/minichess_v2_2d_r1/bench_elo_uci5000_2850_3150.json
+!runs/minichess_v2_2d_r1/config.json
+!runs/minichess_v2_2d_r1/history.json

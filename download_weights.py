@@ -7,14 +7,28 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-# Replace with your Hugging Face repository ID before publishing
 REPO_ID = "Marinc2008/minichess-22m"
-DEFAULT_RUN_NAME = "minichess_22m_r8_final"
-FILES_TO_DOWNLOAD = (
-    "best_model.safetensors",
-    "model_fp16.onnx",
-    "config.json",
-)
+DEFAULT_VERSION = "v2"
+
+# version -> (target run folder, [(remote path in HF repo, local filename), ...])
+VERSIONS = {
+    "v2": (
+        "minichess_v2_2d_r1",
+        (
+            ("v2/best_model.safetensors", "best_model.safetensors"),
+            ("v2/model_fp16.onnx", "model_fp16.onnx"),
+            ("v2/config.json", "config.json"),
+        ),
+    ),
+    "v1": (
+        "minichess_22m_r8_final",
+        (
+            ("best_model.safetensors", "best_model.safetensors"),
+            ("model_fp16.onnx", "model_fp16.onnx"),
+            ("config.json", "config.json"),
+        ),
+    ),
+}
 
 
 def _download_with_urllib(repo_id: str, filename: str, dest: Path) -> None:
@@ -61,19 +75,16 @@ def _download_file(repo_id: str, filename: str, dest: Path, use_hf_hub: bool) ->
 def main() -> int:
     parser = argparse.ArgumentParser(description="Download MiniChess-22M weights from Hugging Face")
     parser.add_argument("--repo_id", type=str, default=REPO_ID, help=f"Hugging Face repo ID (default: {REPO_ID})")
-    parser.add_argument("--run_name", type=str, default=DEFAULT_RUN_NAME, help=f"Target run folder (default: {DEFAULT_RUN_NAME})")
+    parser.add_argument("--version", type=str, choices=sorted(VERSIONS), default=DEFAULT_VERSION, help="Model version: v2 = MiniChessFormer-2D (default), v1 = r8_final")
+    parser.add_argument("--run_name", type=str, default=None, help="Override target run folder (default: depends on --version)")
     parser.add_argument("--force", action="store_true", help="Re-download files even if they already exist")
     args = parser.parse_args()
 
-    if "YOUR_HF_USER" in args.repo_id:
-        print(
-            "[WARN] REPO_ID is still set to the placeholder 'YOUR_HF_USER/minichess-22m'.\n"
-            "       Pass --repo_id <user>/<repo> or update REPO_ID at the top of download_weights.py.",
-            file=sys.stderr,
-        )
+    default_run, files = VERSIONS[args.version]
+    run_name = args.run_name or default_run
 
     base_dir = Path(__file__).resolve().parent
-    out_dir = base_dir / "runs" / args.run_name
+    out_dir = base_dir / "runs" / run_name
     out_dir.mkdir(parents=True, exist_ok=True)
 
     try:
@@ -86,19 +97,19 @@ def main() -> int:
     print(f"[MiniChess-22M] Downloading from https://huggingface.co/{args.repo_id} via {method}")
     print(f"                Target directory: {out_dir}")
 
-    for filename in FILES_TO_DOWNLOAD:
+    for remote_path, filename in files:
         dest = out_dir / filename
         if dest.is_file() and not args.force:
             print(f"  -> {filename}: already present ({dest.stat().st_size / 1e6:.2f} MB), skipping (use --force to overwrite)")
             continue
         try:
-            _download_file(args.repo_id, filename, dest, use_hf_hub=use_hf_hub)
+            _download_file(args.repo_id, remote_path, dest, use_hf_hub=use_hf_hub)
         except (urllib.error.URLError, Exception) as exc:
-            print(f"\n[ERROR] Failed to download {filename} from {args.repo_id}: {exc}", file=sys.stderr)
+            print(f"\n[ERROR] Failed to download {remote_path} from {args.repo_id}: {exc}", file=sys.stderr)
             return 1
 
     print("\n[OK] Weights ready. Launch the interactive Web UI with:")
-    print(f"     python play_hostile.py --run_name {args.run_name}")
+    print(f"     python play_hostile.py --run_name {run_name}")
     return 0
 
 

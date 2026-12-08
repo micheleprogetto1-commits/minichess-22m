@@ -1,0 +1,16 @@
+[Event "MiniChess Elo Benchmark vs Stockfish 3000"]
+[Site "Local"]
+[Date "2026.12.08"]
+[Round "2"]
+[White "Stockfish 3000"]
+[Black "minichess_v2_2d_r1 (UCI-800)"]
+[Result "0-1"]
+[Opening "Italian Game"]
+[Termination "CHECKMATE"]
+
+1. e4 e5 2. Nf3 Nc6 3. Bc4 Bc5 4. Nc3 Nf6 5. d3 O-O 6. a3 d6 7. Bg5 h6 8. Bxf6
+Qxf6 9. Nd5 Qd8 10. O-O a5 11. c3 Ba7 12. Ne3 Ne7 13. Bb3 Ng6 14. d4 c6 15.
+dxe5 dxe5 16. Nf5 Qf6 17. Qc2 Nf4 18. Kh1 g6 19. Nxh6+ Kg7 20. Nxf7 Rxf7 21.
+Bxf7 Bg4 22. Ng1 Rh8 23. g3 Ne2 24. Qd3 Nxg1 25. Kxg1 Rd8 26. Bd5 cxd5 27. exd5
+Bf3 28. c4 e4 29. Qc3 Bd4 30. Qd2 Rh8 31. Rfb1 Rxh2 32. Kxh2 g5 33. Kg1 Qh6 34.
+Kf1 Qh1# 0-1

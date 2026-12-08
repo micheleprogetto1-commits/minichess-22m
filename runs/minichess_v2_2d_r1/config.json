@@ -1,0 +1,14 @@
+{
+  "arch": "chessformer2d",
+  "d_model": 384,
+  "n_layers": 12,
+  "n_heads": 12,
+  "d_ff": 1152,
+  "ffn_type": "relu2",
+  "smolgen": true,
+  "smolgen_per_sq": 16,
+  "smolgen_bottleneck": 128,
+  "smolgen_hidden": 64,
+  "spatial_policy": true,
+  "d_head_spatial": 128
+}

@@ -11,6 +11,7 @@ from pathlib import Path
 
 import chess
 import chess.engine
+import chess.pgn
 
 from minichess import BASE_DIR, RUNS_DIR
 from play_hostile import HostileChessEngine
@@ -149,6 +150,30 @@ def tier_perf_elo(sf_elo: int, score: float, games: int) -> float:
     return round(sf_elo + 400.0 * math.log10(p / (1.0 - p)), 1)
 
 
+def format_benchmark_pgn(
+    board: chess.Board,
+    event_name: str,
+    round_label: str,
+    white_name: str,
+    black_name: str,
+    result_str: str,
+    opening_name: str,
+    termination: str,
+) -> str:
+    pgn_game = chess.pgn.Game.from_board(board)
+    pgn_game.headers["Event"] = event_name
+    pgn_game.headers["Site"] = "Local"
+    pgn_game.headers["Date"] = datetime.now().strftime("%Y.%m.%d")
+    pgn_game.headers["Round"] = round_label
+    pgn_game.headers["White"] = white_name
+    pgn_game.headers["Black"] = black_name
+    pgn_game.headers["Result"] = result_str
+    pgn_game.headers["Opening"] = opening_name
+    pgn_game.headers["Termination"] = termination
+    exporter = chess.pgn.StringExporter(headers=True, variations=False, comments=False)
+    return pgn_game.accept(exporter).strip()
+
+
 def play_match_game(
     engine,
     sf: chess.engine.SimpleEngine,
@@ -160,6 +185,7 @@ def play_match_game(
     max_plies: int = 220,
     engine_type: str = "hostile",
     sims: int = 800,
+    return_board: bool = False,
 ):
     if engine_type == "mcts":
         engine.reset_tree(clear_cache=False)
@@ -231,7 +257,7 @@ def play_match_game(
     avg_ms = (ai_ms_total / ai_moves) if ai_moves else 0.0
     avg_nodes = (ai_nodes_total / ai_moves) if ai_moves else 0.0
     avg_nps = (ai_nodes_total / (ai_ms_total / 1000.0)) if ai_ms_total > 0.0 else 0.0
-    return {
+    res_dict = {
         "ai_color": "W" if ai_is_white else "B",
         "ai_score": ai_pts,
         "plies": len(board.move_stack),
@@ -240,6 +266,9 @@ def play_match_game(
         "avg_ai_nodes": round(avg_nodes, 0),
         "avg_ai_nps": round(avg_nps, 1),
     }
+    if return_board:
+        return res_dict, board
+    return res_dict
 
 
 def run_benchmark(args):
@@ -298,6 +327,14 @@ def run_benchmark(args):
 
     t_start = time.perf_counter()
     tier_summaries = []
+    pgn_entries: list[str] = []
+    save_pgn_path = Path(args.save_pgn) if args.save_pgn else None
+    if is_uci:
+        ai_player_name = f"{args.run_name} (UCI-{args.sims})"
+    elif is_mcts:
+        ai_player_name = f"{args.run_name} (MCTS-{args.sims})"
+    else:
+        ai_player_name = f"{args.run_name} (Hostile-L{args.level})"
     loops_str = f" | n_loops={args.n_loops}" if args.n_loops is not None else ""
     n_games_tier = max(1, int(args.games_per_elo))
     n_w_tier = (n_games_tier + 1) // 2
@@ -320,9 +357,10 @@ def run_benchmark(args):
     print("=" * 78)
 
     try:
-        for sf_elo in elos:
+        for tier_idx, sf_elo in enumerate(elos, 1):
             sf_elo_clamped = max(1320, min(3190, sf_elo))
             sf.configure({"UCI_LimitStrength": True, "UCI_Elo": sf_elo_clamped})
+            sf_player_name = f"Stockfish {sf_elo_clamped}"
 
             wins, draws, losses = 0, 0, 0
             w_score, b_score = 0.0, 0.0
@@ -336,7 +374,7 @@ def run_benchmark(args):
                 schedule.append((op_name, op_moves, g_i % 2 == 0))
 
             for g_idx, (op_name, op_moves, ai_w) in enumerate(schedule, 1):
-                g_res = play_match_game(
+                match_out = play_match_game(
                     engine=engine,
                     sf=sf,
                     level=args.level,
@@ -346,7 +384,12 @@ def run_benchmark(args):
                     game_tag=(sf_elo, g_idx),
                     engine_type=args.engine,
                     sims=args.sims,
+                    return_board=(save_pgn_path is not None),
                 )
+                if save_pgn_path is not None:
+                    g_res, final_board = match_out
+                else:
+                    g_res, final_board = match_out, None
                 g_res["game"] = g_idx
                 g_res["opening"] = op_name
                 games_detail.append(g_res)
@@ -355,15 +398,33 @@ def run_benchmark(args):
                 if pts == 1.0:
                     wins += 1
                     sym = "1-0" if ai_w else "0-1"
+                    pgn_result = sym
                     tag = "WIN "
                 elif pts == 0.5:
                     draws += 1
                     sym = "1/2"
+                    pgn_result = "1/2-1/2"
                     tag = "DRAW"
                 else:
                     losses += 1
                     sym = "0-1" if ai_w else "1-0"
+                    pgn_result = sym
                     tag = "LOSS"
+
+                if save_pgn_path is not None and final_board is not None:
+                    round_lbl = str(g_idx) if len(elos) == 1 else f"{tier_idx}.{g_idx}"
+                    pgn_entries.append(
+                        format_benchmark_pgn(
+                            board=final_board,
+                            event_name=f"MiniChess Elo Benchmark vs Stockfish {sf_elo_clamped}",
+                            round_label=round_lbl,
+                            white_name=ai_player_name if ai_w else sf_player_name,
+                            black_name=sf_player_name if ai_w else ai_player_name,
+                            result_str=pgn_result,
+                            opening_name=op_name,
+                            termination=g_res["termination"],
+                        )
+                    )
 
                 if ai_w:
                     w_score += pts
@@ -453,6 +514,10 @@ def run_benchmark(args):
         "tiers": tier_summaries,
     }
     out_path.write_text(json.dumps(report, indent=2), encoding="utf-8")
+    if save_pgn_path is not None:
+        save_pgn_path.parent.mkdir(parents=True, exist_ok=True)
+        pgn_text = ("\n\n".join(pgn_entries) + "\n") if pgn_entries else ""
+        save_pgn_path.write_text(pgn_text, encoding="utf-8")
 
     print("=" * 78)
     if shows_nps:
@@ -472,6 +537,8 @@ def run_benchmark(args):
             f"-> Perf {t['perf_elo']:.0f}"
         )
     print(f"  Salvato JSON in: {out_path} (tempo totale: {total_elapsed:.1f}s)")
+    if save_pgn_path is not None:
+        print(f"  Salvato PGN in:  {save_pgn_path} ({len(pgn_entries)} partite)")
     print("=" * 78)
 
 
@@ -492,4 +559,5 @@ if __name__ == "__main__":
     p.add_argument("--sf_time", type=float, default=0.05, help="Tempo Stockfish per mossa in secondi")
     p.add_argument("--sf_threads", type=int, default=1)
     p.add_argument("--out", type=str, default="", help="Percorso file JSON output")
+    p.add_argument("--save_pgn", type=str, default="", help="Percorso opzionale per salvare tutte le partite in formato PGN")
     run_benchmark(p.parse_args())

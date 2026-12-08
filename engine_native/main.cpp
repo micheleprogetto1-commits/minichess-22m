@@ -630,8 +630,15 @@ private:
 };
 
 // =============================================================================
-// 5. ALBERO MCTS / PUCT CON DOUBLE BUFFERING CPU/GPU, TREE REUSE E CONTEMPT
+// 5. ALBERO MCTS / PUCT CON DOUBLE BUFFERING CPU/GPU, SOLVER ESATTO E CONTEMPT
 // =============================================================================
+enum class ProvenState : uint8_t {
+    UNPROVEN = 0,
+    PROVEN_WIN = 1,   // Vittoria forzata per il giocatore al tratto nel nodo
+    PROVEN_LOSS = 2,  // Sconfitta forzata per il giocatore al tratto nel nodo
+    PROVEN_DRAW = 3   // Patta forzata con gioco ottimale da ambo i lati
+};
+
 struct MCTSNode {
     chess::Move move{};
     float prior = 0.0f;
@@ -640,10 +647,11 @@ struct MCTSNode {
     double value_sum = 0.0;
     uint64_t zhash = 0;
     uint16_t next_unvis_idx = 0;
+    uint16_t mate_plies = 0;
     int8_t in_flight_slot = -1;
     bool is_expanded = false;
-    bool is_terminal = false;
-    float terminal_value = 0.0f;
+    ProvenState proven_state = ProvenState::UNPROVEN;
+    bool proven_by_rep = false;
 
     std::vector<chess::Move> legal_moves;
     std::vector<float> priors;
@@ -651,6 +659,16 @@ struct MCTSNode {
 
     MCTSNode() = default;
     MCTSNode(chess::Move mv, float pr) : move(mv), prior(pr) {}
+
+    [[nodiscard]] bool is_proven() const noexcept {
+        return proven_state != ProvenState::UNPROVEN;
+    }
+
+    void mark_proven(ProvenState st, uint16_t plies, bool by_rep = false) noexcept {
+        proven_state = st;
+        mate_plies = plies;
+        proven_by_rep = by_rep;
+    }
 
     [[nodiscard]] MCTSNode* find_child(chess::Move mv) const noexcept {
         for (const auto& ch : children) {
@@ -769,8 +787,11 @@ public:
     }
 
     void set_double_buffer(bool db) { double_buffer_ = db; }
-    void set_c_puct(float cp) { c_puct_ = std::max(0.1f, cp); }
+    void set_c_puct_init(float cp) { c_puct_init_ = std::max(0.0f, cp); }
+    void set_c_puct_factor(float cf) { c_puct_factor_ = std::max(0.0f, cf); }
+    void set_c_puct_base(float cb) { c_puct_base_ = std::max(1.0f, cb); }
     void set_fpu_reduction(float fpu) { fpu_reduction_ = std::clamp(fpu, 0.0f, 1.0f); }
+    void set_early_stop(bool es) noexcept { early_stop_ = es; }
     void set_prefer_trt(bool trt) {
         if (trt != prefer_trt_) {
             prefer_trt_ = trt;
@@ -798,6 +819,7 @@ public:
     const std::string& active_ep() const noexcept { return backend_.active_ep(); }
     [[nodiscard]] chess::Move last_chosen_move() const noexcept { return last_chosen_move_; }
     [[nodiscard]] bool double_buffer() const noexcept { return double_buffer_; }
+    [[nodiscard]] bool early_stop() const noexcept { return early_stop_; }
 
     void reset_tree(bool clear_cache) {
         saved_root_.reset();
@@ -816,7 +838,8 @@ public:
         int total_sims = 0;
         int total_evals = 0;
         int max_depth = 1;
-        bool immediate_mate = false;
+        int mate_score = 0;  // >0 matto forzato in N mosse per noi, <0 matto subito in N mosse
+        bool early_stopped = false;
     };
 
     SearchResult search(
@@ -865,14 +888,14 @@ public:
             res.win_prob = 1.0f;
             res.total_sims = 1;
             res.total_evals = 1;
-            res.immediate_mate = true;
+            res.mate_score = 1;
             save_root_state(std::move(root), board, base_zhash, game_moves, game_hash_counts, m1);
             res.elapsed_ms = elapsed_since_ms(t0);
             return res;
         }
 
-        // 2. Mossa forzata unica (senza sprecare simulazioni se non richiesto)
-        if (root_legal.size() == 1 && movetime_ms > 0) {
+        // 2. Mossa forzata unica (senza sprecare simulazioni se movetime o EarlyStop attivo)
+        if (root_legal.size() == 1 && (movetime_ms > 0 || early_stop_)) {
             chess::Move only_mv = root_legal[0];
             float wp = 0.5f;
             if (MCTSNode* ch = root->find_child(only_mv); ch && ch->visits > 0) {
@@ -886,6 +909,7 @@ public:
             res.win_prob = std::clamp(wp, 0.0f, 1.0f);
             res.total_sims = 1;
             res.total_evals = 1;
+            res.early_stopped = (target_nodes > 1);
             save_root_state(std::move(root), board, base_zhash, game_moves, game_hash_counts, only_mv);
             res.elapsed_ms = elapsed_since_ms(t0);
             return res;
@@ -920,24 +944,25 @@ public:
         const int max_sims = (target_nodes > 0) ? target_nodes : (use_movetime ? 10'000'000 : 800);
 
         int sims_launched = 0;
+        int sims_completed = 0;
         int max_seldepth = 1;
+        bool early_stop_triggered = false;
         slots_[0].reset_cpu();
         slots_[1].reset_cpu();
         bool slot_active[2] = {false, false};
 
         auto should_continue = [&]() noexcept -> bool {
             if (stop_flag.load(std::memory_order_relaxed)) return false;
+            if (early_stop_triggered) return false;
+            if (root->is_proven()) return false;
             if (sims_launched >= max_sims) return false;
             if (use_movetime && elapsed_since_ms(t0) >= deadline_ms) return false;
             return true;
         };
 
-        // Valore foglia di patta dal punto di vista del giocatore al tratto nella foglia,
-        // corrispondente sempre a (0.5 - contempt_) dal punto di vista della radice.
-        auto draw_value_for_leaf = [&](chess::Color leaf_side) noexcept -> float {
-            if (contempt_ == 0.0f) return 0.5f;
-            float v = (leaf_side == root_color) ? (0.5f - contempt_) : (0.5f + contempt_);
-            return std::clamp(v, 0.01f, 0.99f);
+        auto finish_backprop = [&](const std::vector<MCTSNode*>& p, float lv) noexcept {
+            backprop(p, lv, root_color);
+            ++sims_completed;
         };
 
         // Raccoglie fino a `wave_target_bs` foglie GPU uniche per lo slot `s`
@@ -982,8 +1007,10 @@ public:
                 bool allow_game_rep = true;
                 bool rep_draw = false;
 
-                while (node->is_expanded && !node->is_terminal && !node->legal_moves.empty() && pushed < 250) {
-                    MCTSNode* child = select_child(node);
+                while (node->is_expanded && !node->is_proven() && !node->legal_moves.empty() && pushed < 250) {
+                    const double node_draw_q = static_cast<double>(draw_value_for_side(board.side, root_color));
+                    MCTSNode* child = select_child(node, node_draw_q);
+                    if (!child) break;
                     chess::Move mv = child->move;
                     const uint8_t prev_cr = board.cr;
                     board.make_move(mv, undos[pushed]);
@@ -994,7 +1021,7 @@ public:
                     path.push_back(child);
                     node = child;
 
-                    if (node->is_terminal) break;
+                    if (node->is_proven()) break;
                     if (node->zhash == 0) node->zhash = board.zhash;
 
                     // Una mossa di pedone, cattura o perdita di diritto d'arrocco azzera il dominio di ripetizione
@@ -1013,13 +1040,14 @@ public:
                     for (int hi = path_rep_start; hi < n_path_hashes; ++hi) {
                         if (path_hashes[hi] == zh) ++prev_occ;
                     }
-                    // 2-fold repetition (posizione già vista nella storia partita o lungo il ramo corrente):
-                    // trattata subito come foglia di patta valutata con Contempt (0.5 - contempt lato radice),
-                    // dando comunque precedenza al matto reale sulla scacchiera.
+                    // 3-fold repetition (prev_occ >= 2): patta FIDE certa lungo questo ramo (PROVEN_DRAW).
+                    // 2-fold repetition (prev_occ == 1): trattata come foglia euristica di patta con Contempt,
+                    // dando sempre precedenza al matto reale sulla scacchiera.
                     if (prev_occ >= 1) {
                         if (board.is_checkmate()) {
-                            node->is_terminal = true;
-                            node->terminal_value = 0.0f;
+                            node->mark_proven(ProvenState::PROVEN_LOSS, 0);
+                        } else if (prev_occ >= 2) {
+                            node->mark_proven(ProvenState::PROVEN_DRAW, 0, /*by_rep=*/true);
                         } else {
                             rep_draw = true;
                         }
@@ -1032,7 +1060,7 @@ public:
 
                 // Se collide con una foglia nell'ALTRO buffer GPU, mantiene temporaneamente
                 // la virtual loss per deviare la prossima sonda PUCT su rami diversi, poi la annulla a fine onda.
-                if (!rep_draw && !node->is_terminal && node->in_flight_slot == other_s) {
+                if (!rep_draw && !node->is_proven() && node->in_flight_slot == other_s) {
                     deflected_paths.push_back(std::move(path));
                     --sims_launched;
                     ++cross_collisions;
@@ -1043,13 +1071,17 @@ public:
                 }
 
                 if (rep_draw) {
-                    float dv = draw_value_for_leaf(board.side);
-                    backprop(path, dv);
-                } else if (node->is_terminal) {
-                    float tv = (node->terminal_value == 0.5f)
-                                   ? draw_value_for_leaf(board.side)
-                                   : node->terminal_value;
-                    backprop(path, tv);
+                    finish_backprop(path, draw_value_for_side(board.side, root_color));
+                } else if (node->is_proven()) {
+                    float tv = 0.5f;
+                    if (node->proven_state == ProvenState::PROVEN_WIN) {
+                        tv = 1.0f;
+                    } else if (node->proven_state == ProvenState::PROVEN_LOSS) {
+                        tv = 0.0f;
+                    } else {
+                        tv = draw_value_for_side(board.side, root_color);
+                    }
+                    finish_backprop(path, tv);
                 } else if (auto it_seen = slot.leaf_to_idx.find(node); it_seen != slot.leaf_to_idx.end()) {
                     slot.paths.push_back(PendingPath{std::move(path), node, it_seen->second});
                 } else {
@@ -1057,29 +1089,29 @@ public:
                     uint64_t zh = node->zhash;
 
                     if (board.is_insufficient_material()) {
-                        node->is_terminal = true;
-                        node->terminal_value = 0.5f;
-                        backprop(path, draw_value_for_leaf(board.side));
-                    } else if (pushed == 1 && !board.find_immediate_mate().is_null()) {
-                        node->is_terminal = true;
-                        node->terminal_value = 1.0f;
-                        backprop(path, 1.0f);
+                        node->mark_proven(ProvenState::PROVEN_DRAW, 0);
+                        finish_backprop(path, draw_value_for_side(board.side, root_color));
                     } else if (board.halfmove_clock < 100 && tt_.get(zh) != nullptr) {
                         const auto* cached = tt_.get(zh);
                         expand_node(node, cached->moves, cached->priors);
-                        backprop(path, cached->wp);
+                        finish_backprop(path, cached->wp);
                     } else {
                         chess::MoveList legal_leaf;
                         board.generate_legal_moves(legal_leaf);
                         if (legal_leaf.empty()) {
-                            float term_v = board.in_check() ? 0.0f : 0.5f;
-                            node->is_terminal = true;
-                            node->terminal_value = term_v;
-                            backprop(path, (term_v == 0.5f) ? draw_value_for_leaf(board.side) : term_v);
+                            if (board.in_check()) {
+                                node->mark_proven(ProvenState::PROVEN_LOSS, 0);
+                                finish_backprop(path, 0.0f);
+                            } else {
+                                node->mark_proven(ProvenState::PROVEN_DRAW, 0);
+                                finish_backprop(path, draw_value_for_side(board.side, root_color));
+                            }
                         } else if (board.halfmove_clock >= 100) {
-                            node->is_terminal = true;
-                            node->terminal_value = 0.5f;
-                            backprop(path, draw_value_for_leaf(board.side));
+                            node->mark_proven(ProvenState::PROVEN_DRAW, 0);
+                            finish_backprop(path, draw_value_for_side(board.side, root_color));
+                        } else if (has_mate_in_one(board, legal_leaf)) {
+                            node->mark_proven(ProvenState::PROVEN_WIN, 1);
+                            finish_backprop(path, 1.0f);
                         } else {
                             int uidx = 0;
                             if (auto it_zh = slot.zh_to_idx.find(zh); it_zh != slot.zh_to_idx.end()) {
@@ -1105,6 +1137,10 @@ public:
 
             for (const auto& dp : deflected_paths) {
                 cancel_virtual_loss(dp);
+            }
+
+            if (!early_stop_triggered && can_early_stop(root.get(), sims_completed, max_sims, target_nodes)) {
+                early_stop_triggered = true;
             }
 
             slot.count = static_cast<int>(slot.uniq.size());
@@ -1145,14 +1181,18 @@ public:
             for (auto& pp : slot.paths) {
                 pp.leaf->in_flight_slot = -1;
                 const auto& ent = entries[pp.uniq_idx];
-                if (!pp.leaf->is_expanded) {
+                if (!pp.leaf->is_expanded && !pp.leaf->is_proven()) {
                     expand_node(pp.leaf, ent.moves, ent.priors);
                 }
-                backprop(pp.nodes, ent.wp);
+                finish_backprop(pp.nodes, ent.wp);
             }
 
             slot.reset_cpu();
             slot_active[s] = false;
+
+            if (!early_stop_triggered && can_early_stop(root.get(), sims_completed, max_sims, target_nodes)) {
+                early_stop_triggered = true;
+            }
         };
 
         if (double_buffer_) {
@@ -1222,42 +1262,117 @@ public:
             }
         }
 
-        // Selezione mossa finale identica a mcts_engine.py: (visits, q_root, prior)
-        MCTSNode* best_ch = nullptr;
-        int best_vis = -1;
-        double best_q = -1.0;
-        float best_pr = -1.0f;
+        // Selezione mossa finale Solver-Aware + (visits, q_root, prior):
+        // 1) PROVEN_LOSS nel figlio (vittoria forzata per la radice): matto più corto (mate_plies minimo).
+        // 2) Se esistono patte forzate (PROVEN_DRAW): evita stalli accidentali scegliendo la migliore
+        //    mossa UNPROVEN con Q > draw_root_q; se invece tutte le mosse UNPROVEN sono inferiori alla patta,
+        //    salva la partita scegliendo PROVEN_DRAW.
+        // 3) Posizione normale senza stati provati: standard (visits, q_root, prior).
+        // 4) Sconfitta forzata su tutti i rami (PROVEN_WIN nel figlio): massimizza mate_plies (resistenza massima).
+        const double draw_root_q = static_cast<double>(draw_value_for_side(root_color, root_color));
+        auto is_better_std = [](const MCTSNode* a, double qa, const MCTSNode* b, double qb) noexcept -> bool {
+            if (!b) return true;
+            if (a->visits != b->visits) return a->visits > b->visits;
+            if (std::abs(qa - qb) > 1e-12) return qa > qb;
+            return a->prior > b->prior;
+        };
 
-        for (const auto& ch : root->children) {
+        MCTSNode* best_win_ch = nullptr;
+        double best_win_q = -1.0;
+
+        MCTSNode* best_unproven_ch = nullptr;
+        double best_unproven_q = -1.0;
+
+        MCTSNode* best_winning_unproven_ch = nullptr;
+        double best_winning_unproven_q = -1.0;
+
+        MCTSNode* best_draw_ch = nullptr;
+        double best_draw_q = -1.0;
+
+        MCTSNode* best_loss_ch = nullptr;
+        double best_loss_q = -1.0;
+
+        for (const auto& ch_ptr : root->children) {
+            MCTSNode* ch = ch_ptr.get();
             double q_root = (ch->visits > 0) ? (1.0 - ch->value_sum / ch->visits) : 0.0;
-            bool better = false;
-            if (ch->visits != best_vis) {
-                better = ch->visits > best_vis;
-            } else if (std::abs(q_root - best_q) > 1e-12) {
-                better = q_root > best_q;
-            } else {
-                better = ch->prior > best_pr;
-            }
-            if (better) {
-                best_vis = ch->visits;
-                best_q = q_root;
-                best_pr = ch->prior;
-                best_ch = ch.get();
+
+            if (ch->proven_state == ProvenState::PROVEN_LOSS) {
+                bool better = false;
+                if (!best_win_ch) {
+                    better = true;
+                } else if (ch->mate_plies != best_win_ch->mate_plies) {
+                    better = ch->mate_plies < best_win_ch->mate_plies;
+                } else {
+                    better = is_better_std(ch, q_root, best_win_ch, best_win_q);
+                }
+                if (better) {
+                    best_win_ch = ch;
+                    best_win_q = q_root;
+                }
+            } else if (ch->proven_state == ProvenState::PROVEN_DRAW) {
+                if (is_better_std(ch, draw_root_q, best_draw_ch, best_draw_q)) {
+                    best_draw_ch = ch;
+                    best_draw_q = draw_root_q;
+                }
+            } else if (ch->proven_state == ProvenState::UNPROVEN) {
+                if (is_better_std(ch, q_root, best_unproven_ch, best_unproven_q)) {
+                    best_unproven_ch = ch;
+                    best_unproven_q = q_root;
+                }
+                if (ch->visits > 0 && q_root > draw_root_q) {
+                    if (is_better_std(ch, q_root, best_winning_unproven_ch, best_winning_unproven_q)) {
+                        best_winning_unproven_ch = ch;
+                        best_winning_unproven_q = q_root;
+                    }
+                }
+            } else {  // ProvenState::PROVEN_WIN per l'avversario => sconfitta forzata per la radice
+                bool better = false;
+                if (!best_loss_ch) {
+                    better = true;
+                } else if (ch->mate_plies != best_loss_ch->mate_plies) {
+                    better = ch->mate_plies > best_loss_ch->mate_plies;
+                } else {
+                    better = is_better_std(ch, q_root, best_loss_ch, best_loss_q);
+                }
+                if (better) {
+                    best_loss_ch = ch;
+                    best_loss_q = q_root;
+                }
             }
         }
 
-        if (best_ch) {
-            res.best_move = best_ch->move;
-            res.win_prob = (best_ch->visits > 0)
-                               ? static_cast<float>(1.0 - best_ch->value_sum / best_ch->visits)
-                               : 0.5f;
+        if (best_win_ch) {
+            res.best_move = best_win_ch->move;
+            res.win_prob = 1.0f;
+            int plies = static_cast<int>(best_win_ch->mate_plies) + 1;
+            res.mate_score = (plies + 1) / 2;
+        } else if (best_draw_ch) {
+            if (best_winning_unproven_ch) {
+                res.best_move = best_winning_unproven_ch->move;
+                res.win_prob = static_cast<float>(best_winning_unproven_q);
+            } else {
+                res.best_move = best_draw_ch->move;
+                res.win_prob = 0.5f;
+            }
+        } else if (best_unproven_ch) {
+            res.best_move = best_unproven_ch->move;
+            res.win_prob = (best_unproven_ch->visits > 0) ? static_cast<float>(best_unproven_q) : 0.5f;
+        } else if (root->next_unvis_idx < root->legal_moves.size()) {
+            res.best_move = root->legal_moves[root->next_unvis_idx];
+            res.win_prob = (root->visits > 0) ? static_cast<float>(root->value_sum / root->visits) : 0.5f;
+        } else if (best_loss_ch) {
+            res.best_move = best_loss_ch->move;
+            res.win_prob = 0.0f;
+            int plies = static_cast<int>(best_loss_ch->mate_plies) + 1;
+            res.mate_score = -((plies + 1) / 2);
         } else if (!root->legal_moves.empty()) {
             res.best_move = root->legal_moves[0];
             res.win_prob = (root->visits > 0) ? static_cast<float>(root->value_sum / root->visits) : 0.5f;
         }
         res.win_prob = std::clamp(res.win_prob, 0.0f, 1.0f);
-        res.total_sims = std::max(sims_launched, res.total_evals);
+        res.total_sims = std::max(1, std::max(sims_launched, res.total_evals));
         res.max_depth = std::max(1, max_seldepth);
+        res.early_stopped = early_stop_triggered;
 
         save_root_state(std::move(root), board, base_zhash, game_moves, game_hash_counts, res.best_move);
         res.elapsed_ms = elapsed_since_ms(t0);
@@ -1276,6 +1391,83 @@ private:
         return (1.0f - mat_weight_) * neural_wp + mat_weight_ * b.material_wp();
     }
 
+    [[nodiscard]] float draw_value_for_side(chess::Color side_to_move, chess::Color root_color) const noexcept {
+        if (contempt_ == 0.0f) return 0.5f;
+        float v = (side_to_move == root_color) ? (0.5f - contempt_) : (0.5f + contempt_);
+        return std::clamp(v, 0.01f, 0.99f);
+    }
+
+    static bool has_mate_in_one(chess::Board& b, const chess::MoveList& legal) noexcept {
+        chess::UndoInfo u;
+        for (chess::Move mv : legal) {
+            b.make_move(mv, u);
+            bool mate = b.is_checkmate();
+            b.unmake_move(mv, u);
+            if (mate) return true;
+        }
+        return false;
+    }
+
+    static void try_prove_node(MCTSNode* nd) noexcept {
+        if (!nd->is_expanded || nd->legal_moves.empty()) return;
+        if (nd->proven_state == ProvenState::PROVEN_LOSS || nd->proven_state == ProvenState::PROVEN_DRAW) {
+            return;
+        }
+
+        // 1. Basta un solo figlio PROVEN_LOSS (avversario sconfitto) per dimostrare PROVEN_WIN,
+        //    scegliendo la distanza al matto più breve.
+        bool has_win = false;
+        uint16_t min_win_plies = UINT16_MAX;
+        for (const auto& ch : nd->children) {
+            if (ch->proven_state == ProvenState::PROVEN_LOSS) {
+                has_win = true;
+                uint16_t cand = static_cast<uint16_t>(std::min<uint32_t>(UINT16_MAX - 1, ch->mate_plies + 1));
+                if (cand < min_win_plies) min_win_plies = cand;
+            }
+        }
+        if (has_win) {
+            nd->proven_state = ProvenState::PROVEN_WIN;
+            nd->mate_plies = min_win_plies;
+            nd->proven_by_rep = false;
+            return;
+        }
+        if (nd->proven_state == ProvenState::PROVEN_WIN) {
+            return;
+        }
+
+        // 2. Per PROVEN_LOSS o PROVEN_DRAW tutti i figli legali devono essere istanziati e risolti.
+        if (nd->children.size() < nd->legal_moves.size()) {
+            return;
+        }
+
+        bool any_draw = false;
+        bool any_rep = false;
+        uint16_t max_loss_plies = 0;
+        for (const auto& ch : nd->children) {
+            if (ch->proven_state == ProvenState::UNPROVEN) {
+                return;
+            }
+            if (ch->proven_state == ProvenState::PROVEN_DRAW) {
+                any_draw = true;
+                if (ch->proven_by_rep) any_rep = true;
+            } else if (ch->proven_state == ProvenState::PROVEN_WIN) {
+                uint16_t cand = static_cast<uint16_t>(std::min<uint32_t>(UINT16_MAX - 1, ch->mate_plies + 1));
+                if (cand > max_loss_plies) max_loss_plies = cand;
+                if (ch->proven_by_rep) any_rep = true;
+            }
+        }
+
+        if (any_draw) {
+            nd->proven_state = ProvenState::PROVEN_DRAW;
+            nd->mate_plies = 0;
+            nd->proven_by_rep = any_rep;
+        } else {
+            nd->proven_state = ProvenState::PROVEN_LOSS;
+            nd->mate_plies = max_loss_plies;
+            nd->proven_by_rep = any_rep;
+        }
+    }
+
     static void expand_node(
         MCTSNode* node,
         const std::vector<chess::Move>& sorted_moves,
@@ -1287,11 +1479,26 @@ private:
         node->is_expanded = true;
     }
 
-    static void backprop(const std::vector<MCTSNode*>& path, float leaf_value) noexcept {
+    void backprop(const std::vector<MCTSNode*>& path, float leaf_value, chess::Color root_color) const noexcept {
         double v = static_cast<double>(leaf_value);
-        for (auto it = path.rbegin(); it != path.rend(); ++it) {
-            MCTSNode* nd = *it;
+        const int n = static_cast<int>(path.size());
+        for (int i = n - 1; i >= 0; --i) {
+            MCTSNode* nd = path[i];
             nd->virtual_loss = std::max(0, nd->virtual_loss - 1);
+
+            if (i < n - 1) {
+                try_prove_node(nd);
+            }
+
+            if (nd->proven_state == ProvenState::PROVEN_WIN) {
+                v = 1.0;
+            } else if (nd->proven_state == ProvenState::PROVEN_LOSS) {
+                v = 0.0;
+            } else if (nd->proven_state == ProvenState::PROVEN_DRAW) {
+                chess::Color nd_side = ((i & 1) == 0) ? root_color : ~root_color;
+                v = static_cast<double>(draw_value_for_side(nd_side, root_color));
+            }
+
             nd->visits += 1;
             nd->value_sum += v;
             v = 1.0 - v;
@@ -1304,9 +1511,72 @@ private:
         }
     }
 
-    MCTSNode* select_child(MCTSNode* node) {
-        double tot_n = static_cast<double>(node->visits + node->virtual_loss) - 1.0;
-        double c_puct_sqrt = static_cast<double>(c_puct_) * std::sqrt(tot_n > 1.0 ? tot_n : 1.0);
+    [[nodiscard]] double compute_dynamic_cpuct(double parent_n) const noexcept {
+        const double n = std::max(0.0, parent_n);
+        const double cb = static_cast<double>(c_puct_base_);
+        return static_cast<double>(c_puct_init_) +
+               static_cast<double>(c_puct_factor_) * std::log((n + cb + 1.0) / cb);
+    }
+
+    [[nodiscard]] bool can_early_stop(
+        const MCTSNode* root,
+        int sims_done,
+        int max_sims,
+        int target_nodes
+    ) const noexcept {
+        if (!early_stop_ || target_nodes <= 0 || max_sims <= 0) return false;
+        if (static_cast<double>(sims_done) < 0.4 * static_cast<double>(max_sims)) return false;
+
+        const int remaining_nodes = std::max(0, max_sims - sims_done);
+        if (root->legal_moves.size() <= 1) return true;
+
+        const MCTSNode* ch1 = nullptr;
+        const MCTSNode* ch2 = nullptr;
+
+        for (const auto& ch_ptr : root->children) {
+            const MCTSNode* ch = ch_ptr.get();
+            if (!ch1 || ch->visits > ch1->visits ||
+                (ch->visits == ch1->visits && ch->prior > ch1->prior)) {
+                ch2 = ch1;
+                ch1 = ch;
+            } else if (!ch2 || ch->visits > ch2->visits ||
+                       (ch->visits == ch2->visits && ch->prior > ch2->prior)) {
+                ch2 = ch;
+            }
+        }
+
+        if (!ch1 || ch1->visits <= 0) return false;
+        if (ch1->proven_state == ProvenState::PROVEN_WIN || ch1->proven_state == ProvenState::PROVEN_DRAW) {
+            return false;
+        }
+
+        const int n1 = ch1->visits;
+        const int n2 = (ch2 != nullptr) ? ch2->visits : 0;
+        if (n1 <= n2 + remaining_nodes) return false;
+
+        const double q1 = (ch1->proven_state == ProvenState::PROVEN_LOSS)
+                              ? 1.0
+                              : (1.0 - ch1->value_sum / static_cast<double>(ch1->visits));
+        double q2 = 0.0;
+        if (ch2 != nullptr && ch2->visits > 0) {
+            if (ch2->proven_state == ProvenState::PROVEN_LOSS) {
+                q2 = 1.0;
+            } else if (ch2->proven_state == ProvenState::PROVEN_WIN) {
+                q2 = 0.0;
+            } else if (ch2->proven_state == ProvenState::PROVEN_DRAW) {
+                q2 = static_cast<double>(std::clamp(0.5f - contempt_, 0.01f, 0.99f));
+            } else {
+                q2 = 1.0 - ch2->value_sum / static_cast<double>(ch2->visits);
+            }
+        }
+
+        return q1 >= q2 - 0.01;
+    }
+
+    MCTSNode* select_child(MCTSNode* node, double node_draw_q) {
+        const double tot_n = std::max(0.0, static_cast<double>(node->visits + node->virtual_loss) - 1.0);
+        const double cpuct = compute_dynamic_cpuct(tot_n);
+        const double c_puct_sqrt = cpuct * std::sqrt(tot_n > 1.0 ? tot_n : 1.0);
 
         double visited_prior_sum = 0.0;
         MCTSNode* best_ch = nullptr;
@@ -1318,7 +1588,28 @@ private:
             MCTSNode* ch = ch_ptr.get();
             double eff_n = static_cast<double>(ch->visits + ch->virtual_loss);
             float pr = ch->prior;
-            if (eff_n > 0.0) {
+            if (ch->proven_state == ProvenState::PROVEN_LOSS) {
+                visited_prior_sum += static_cast<double>(pr);
+                double score = 1000.0 - static_cast<double>(ch->mate_plies);
+                if (score > best_score) {
+                    best_score = score;
+                    best_ch = ch;
+                }
+            } else if (ch->proven_state == ProvenState::PROVEN_WIN) {
+                visited_prior_sum += static_cast<double>(pr);
+                double score = -1000.0 + static_cast<double>(ch->mate_plies) * 0.01;
+                if (score > best_score) {
+                    best_score = score;
+                    best_ch = ch;
+                }
+            } else if (ch->proven_state == ProvenState::PROVEN_DRAW) {
+                visited_prior_sum += static_cast<double>(pr);
+                double score = node_draw_q / (1.0 + static_cast<double>(ch->virtual_loss));
+                if (score > best_score) {
+                    best_score = score;
+                    best_ch = ch;
+                }
+            } else if (eff_n > 0.0) {
                 visited_prior_sum += static_cast<double>(pr);
                 double score = (static_cast<double>(ch->visits) - ch->value_sum) / eff_n +
                                c_puct_sqrt * static_cast<double>(pr) / (1.0 + eff_n);
@@ -1362,22 +1653,45 @@ private:
         root->move = chess::Move{};
         root->virtual_loss = 0;
         root->in_flight_slot = -1;
-        root->is_terminal = false;
+        if (!root->is_expanded) {
+            root->proven_state = ProvenState::UNPROVEN;
+            root->mate_plies = 0;
+            root->proven_by_rep = false;
+        }
 
-        std::vector<MCTSNode*> stack;
-        stack.push_back(root.get());
-        while (!stack.empty()) {
-            MCTSNode* nd = stack.back();
-            stack.pop_back();
+        std::vector<MCTSNode*> order;
+        order.reserve(256);
+        order.push_back(root.get());
+        bool any_rep_proven = false;
+
+        for (size_t i = 0; i < order.size(); ++i) {
+            MCTSNode* nd = order[i];
             nd->virtual_loss = 0;
             nd->in_flight_slot = -1;
-            if (nd != root.get() && nd->is_terminal && !nd->is_expanded && nd->terminal_value == 1.0f) {
-                nd->is_terminal = false;
-                nd->terminal_value = 0.0f;
-            }
+            if (nd->proven_by_rep) any_rep_proven = true;
             for (auto& ch : nd->children) {
-                if (ch) stack.push_back(ch.get());
+                if (ch) order.push_back(ch.get());
             }
+        }
+
+        if (any_rep_proven) {
+            for (auto it = order.rbegin(); it != order.rend(); ++it) {
+                MCTSNode* nd = *it;
+                if (!nd->is_expanded) {
+                    if (nd->proven_by_rep) {
+                        nd->proven_state = ProvenState::UNPROVEN;
+                        nd->mate_plies = 0;
+                        nd->proven_by_rep = false;
+                    }
+                } else {
+                    nd->proven_state = ProvenState::UNPROVEN;
+                    nd->mate_plies = 0;
+                    nd->proven_by_rep = false;
+                    try_prove_node(nd);
+                }
+            }
+        } else if (root->is_expanded) {
+            try_prove_node(root.get());
         }
         return root;
     }
@@ -1527,8 +1841,11 @@ private:
     float contempt_ = 0.05f;
     int batch_size_ = 32;
     bool double_buffer_ = false;
-    float c_puct_ = 1.5f;
+    float c_puct_init_ = 1.75f;
+    float c_puct_factor_ = 2.50f;
+    float c_puct_base_ = 19652.0f;
     float fpu_reduction_ = 0.20f;
+    bool early_stop_ = true;
     bool prefer_trt_ = false;
     bool force_reload_ = false;
 
@@ -1715,8 +2032,11 @@ void run_uci_loop() {
                       << "option name Contempt type string default 0.05\n"
                       << "option name BatchSize type spin default 32 min 1 max 64\n"
                       << "option name DoubleBuffer type check default false\n"
-                      << "option name CPuct type string default 1.5\n"
+                      << "option name CPuctInit type string default 1.75\n"
+                      << "option name CPuctFactor type string default 2.50\n"
+                      << "option name CPuctBase type string default 19652.0\n"
                       << "option name FPUReduction type string default 0.20\n"
+                      << "option name EarlyStop type check default true\n"
                       << "option name ExecutionProvider type combo default CUDA var CUDA var TensorRT\n"
                       << "uciok\n"
                       << std::flush;
@@ -1769,10 +2089,17 @@ void run_uci_loop() {
                 } else if (name_l == "doublebuffer") {
                     std::string vl = to_lower_ascii(opt_val);
                     engine.set_double_buffer(vl == "true" || vl == "1" || vl == "on");
-                } else if (name_l == "cpuct") {
-                    engine.set_c_puct(std::stof(opt_val));
+                } else if (name_l == "cpuctinit" || name_l == "cpuct") {
+                    engine.set_c_puct_init(std::stof(opt_val));
+                } else if (name_l == "cpuctfactor") {
+                    engine.set_c_puct_factor(std::stof(opt_val));
+                } else if (name_l == "cpuctbase") {
+                    engine.set_c_puct_base(std::stof(opt_val));
                 } else if (name_l == "fpureduction") {
                     engine.set_fpu_reduction(std::stof(opt_val));
+                } else if (name_l == "earlystop") {
+                    std::string vl = to_lower_ascii(opt_val);
+                    engine.set_early_stop(vl == "true" || vl == "1" || vl == "on");
                 } else if (name_l == "executionprovider") {
                     engine.set_prefer_trt(to_lower_ascii(opt_val) == "tensorrt");
                 }
@@ -1857,8 +2184,8 @@ void run_uci_loop() {
                       << " nodes " << res.total_sims
                       << " nps " << nps
                       << " time " << ms_int;
-            if (res.immediate_mate) {
-                std::cout << " score mate 1";
+            if (res.mate_score != 0) {
+                std::cout << " score mate " << res.mate_score;
             } else {
                 std::cout << " score cp " << winprob_to_cp(res.win_prob);
             }
@@ -1957,6 +2284,7 @@ int run_micro_bench(int sims, int batch_size, const std::string& model_override,
     if (!model_override.empty()) engine.set_model_path(model_override);
     engine.set_batch_size(batch_size);
     engine.set_double_buffer(double_buf);
+    engine.set_early_stop(false);
     engine.ensure_ready();
 
     // Posizione di mediogioco tattico ricco (Siciliana Aperta) per misurare NPS reali senza scorciatoie banali
