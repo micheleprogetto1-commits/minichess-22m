@@ -1,0 +1,125 @@
+{
+  "timestamp": "2026-12-08T19:33:50",
+  "run_name": "minichess_v2_2d_r1",
+  "mode": "policy",
+  "backend": "cudagraph",
+  "dataset": "C:\\progetti-ai\\minichess-22m\\data_chess\\lichess_puzzles_10k.parquet",
+  "n_requested": 10000,
+  "batch_size": 128,
+  "sims": 0,
+  "early_stop": null,
+  "metrics": {
+    "n_puzzles": 10000,
+    "solved": 7004,
+    "solved_pct": 70.04,
+    "move1_correct": 7858,
+    "move1_pct": 78.58,
+    "puzzle_elo_mle": 1797.8,
+    "puzzle_elo_ci95": 11.7,
+    "by_rating": {
+      "<1000": {
+        "count": 2238,
+        "solved": 2153,
+        "solved_pct": 96.2,
+        "move1_correct": 2157,
+        "move1_pct": 96.38
+      },
+      "1000-1500": {
+        "count": 3330,
+        "solved": 2726,
+        "solved_pct": 81.86,
+        "move1_correct": 2815,
+        "move1_pct": 84.53
+      },
+      "1500-2000": {
+        "count": 2528,
+        "solved": 1567,
+        "solved_pct": 61.99,
+        "move1_correct": 1794,
+        "move1_pct": 70.97
+      },
+      "2000-2500": {
+        "count": 1521,
+        "solved": 508,
+        "solved_pct": 33.4,
+        "move1_correct": 873,
+        "move1_pct": 57.4
+      },
+      "2500+": {
+        "count": 383,
+        "solved": 50,
+        "solved_pct": 13.05,
+        "move1_correct": 219,
+        "move1_pct": 57.18
+      }
+    },
+    "by_theme": {
+      "mateIn1": {
+        "count": 1436,
+        "solved": 1409,
+        "solved_pct": 98.12,
+        "move1_correct": 1409,
+        "move1_pct": 98.12
+      },
+      "mateIn2": {
+        "count": 1279,
+        "solved": 1087,
+        "solved_pct": 84.99,
+        "move1_correct": 1096,
+        "move1_pct": 85.69
+      },
+      "fork": {
+        "count": 1288,
+        "solved": 956,
+        "solved_pct": 74.22,
+        "move1_correct": 1050,
+        "move1_pct": 81.52
+      },
+      "pin": {
+        "count": 566,
+        "solved": 348,
+        "solved_pct": 61.48,
+        "move1_correct": 406,
+        "move1_pct": 71.73
+      },
+      "sacrifice": {
+        "count": 730,
+        "solved": 266,
+        "solved_pct": 36.44,
+        "move1_correct": 344,
+        "move1_pct": 47.12
+      },
+      "endgame": {
+        "count": 5013,
+        "solved": 3454,
+        "solved_pct": 68.9,
+        "move1_correct": 3930,
+        "move1_pct": 78.4
+      }
+    },
+    "by_side": {
+      "white": {
+        "count": 5216,
+        "solved": 3649,
+        "solved_pct": 69.96,
+        "move1_correct": 4072,
+        "move1_pct": 78.07
+      },
+      "black": {
+        "count": 4784,
+        "solved": 3355,
+        "solved_pct": 70.13,
+        "move1_correct": 3786,
+        "move1_pct": 79.14
+      }
+    },
+    "timing": {
+      "elapsed_s": 5.902,
+      "puzzles_per_sec": 1694.29,
+      "total_ai_moves": 18711,
+      "ms_per_move": 0.315,
+      "total_nodes": 18711,
+      "nps": 3170.2
+    }
+  }
+}
