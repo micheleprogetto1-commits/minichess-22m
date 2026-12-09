@@ -1,8 +1,9 @@
-# MiniChessFormer-2D (v2.0)
+# MiniChessFormer-2D (v2.1)
 
-A **21.78M-parameter Chess Transformer** (`12L`, `d_model=384`, `12` heads, `d_head=32`, 2D Relative Positional Bias `225+35`, Lc0-style shared-projection Smolgen, ReLU² FFN) trained from scratch in **5 hours (0.88 epochs, 3.67 GB VRAM)** on a single **RTX 5050 Laptop GPU (8 GB)**.
+A **21.78M-parameter Chess Transformer** (`12L`, `d_model=384`, `12` heads, `d_head=32`, 2D Relative Positional Bias `225+35`, Lc0-style shared-projection Smolgen, ReLU² FFN) trained from scratch on a single **RTX 5050 Laptop GPU (8 GB, 3.67 GB VRAM)** — **5 hours** for `v2.0` Stage 1 (`0.88` epochs, `Val Loss 4.7991`) + **2.5 hours** Stage 2 fine-tuning for `v2.1` (`Val Loss 4.7487`, `Top-1 31.20%`).
 
-With a C++20 + ONNX Runtime CUDA Graph MCTS engine (`5,000` sims, ~1.0 s/move) it scored **`+38 =22 -0` over 60 games** against Stockfish `UCI_LimitStrength` 2400–3150 (Stockfish at 0.05 s/move, 1 thread), for a pooled-tier estimate of **`3120 ± 137` Elo (MLE)** on the 2850–3150 gauntlet.
+- **Lichess Puzzles (`eval_puzzles.py`)**: **`70.04%` solved (`1798 ± 12` Elo, `98.1% mateIn1`)** on `10,000` puzzles with **zero search** (pure depth-0 policy, vs `26.90%` / `1043` Elo for `v1` and `68.32%` independently verified on Reddit for `v2.0`), climbing to **`96.80%` (`484/500`, `2694 ± 105` Elo, `100% mateIn1/mateIn2`, `69.6%` on `2500+`)** at `800` native C++20 MCTS sims/move (~`0.10` s/move).
+- **Stockfish `UCI_LimitStrength` gauntlets**: **`+38 =22 -0` over 60 games** against Stockfish 2400–3150 (`5,000` sims, ~1.0 s/move; Stockfish at 0.05 s/move, 1 thread), for a pooled-tier estimate of **`3120 ± 137` Elo (MLE)** on the 2850–3150 gauntlet.
 
 No tablebases, no opening book beyond a 5-opening benchmark suite. v1 (`r8_final`, 22.19M, ~2643 Elo) is kept below for comparison.
 
@@ -20,25 +21,37 @@ Setup: C++20 UCI engine, `5,000` sims/move, `BatchSize=32`, `Contempt=0.05`; Sto
 
 > **Caveats.** Stockfish `UCI_Elo` (capped at 3190, 50 ms/move here) is **not** equal-clock CCRL Elo, and these numbers should not be read as CCRL ratings. 10 games per tier is a small sample; draws dominate against the strongest tiers. An earlier, separate 8-game run vs SF 3000/3150 ([`bench_elo_uci5000.json`](runs/minichess_v2_2d_r1/bench_elo_uci5000.json), not part of the 60 above) went `+0 =7 -1`, the loss being an `ADJUDICATED_LOSS` at the 220-ply cap. Next milestones: a clock-controlled `fastchess` CCRL gauntlet, native TensorRT FP8/INT8, MCGS and Syzygy.
 
-### v1 vs v2 (same 30M-position dataset)
+### Lichess Puzzles Benchmark (`eval_puzzles.py`)
 
-| | v1 `r8_final` | v2 `minichess_v2_2d_r1` |
-| :--- | :---: | :---: |
-| Params | 22.19M | **21.78M** |
-| Training VRAM | 4.10 GB | **3.67 GB** |
-| Val Loss | 5.2474 | **4.7991** |
-| Top-1 policy accuracy | 24.89% | **30.94%** |
-| Top-3 policy accuracy | 54.65% | **64.38%** |
-| Score vs SF 2400–2700 (30 games) | 18.5 / 30 | **29.5 / 30** |
-| Elo (MLE, SF `UCI_Elo`) | 2643 | **3120** (2850–3150 gauntlet) |
+Official multi-move Lichess puzzles (`Lichess/chess-puzzles`), requiring every ply of the tactical sequence (or an alternative immediate checkmate) to be found:
 
-The two Elo figures come from different tier sets (v1: 2400–2700, v2: 2850–3150) and are not a controlled like-for-like measurement. The like-for-like row is the score vs SF 2400–2700.
+| Model / Mode | Search | Puzzles (`N`) | Solved | Move #1 | Puzzle Elo (MLE) | Highlights | Raw log |
+| :--- | :---: | :---: | :---: | :---: | :---: | :--- | :--- |
+| `v1` (`r8_final`) — Policy | `0` nodes (depth-0) | `10,000` | **26.90%** (`2,690`) | 43.29% | **1043 ± 11** | `46.9%` `mateIn1`, `29.4%` `mateIn2`, `2.4%` on `2500+` (`2,345` puz/s) | [`puzzles_policy_10000.json`](runs/minichess_22m_r8_final/puzzles_policy_10000.json) |
+| `v2.0` (`minichess_v2_2d_r1` S1) — Policy | `0` nodes (depth-0) | `10,000` | **68.32%** | — | — | Independent community verification on Reddit | — |
+| `v2.1` (`minichess_v2_2d_r1` S2) — Policy | `0` nodes (depth-0) | `10,000` | **70.04%** (`7,004`) | 78.58% | **1798 ± 12** | **`98.1%` `mateIn1`** (`1,409/1,436`), `85.0%` `mateIn2`, `74.2%` `fork`, `13.1%` on `2500+` (`1,694` puz/s) | [`puzzles_policy_10000.json`](runs/minichess_v2_2d_r1/puzzles_policy_10000.json) |
+| `v2.1` (`minichess_v2_2d_r1` S2) — UCI-800 | `800` MCTS sims | `500` | **96.80%** (`484/500`) | 98.00% | **2694 ± 105** | **`100%` `mateIn1` (`67/67`) & `mateIn2` (`53/53`)**, **`69.6%` on `2500+`** (`16/23`), ~`101` ms/move | [`puzzles_uci_500.json`](runs/minichess_v2_2d_r1/puzzles_uci_500.json) |
 
-### Training curve
+### v1 vs v2.0 vs v2.1 (same 30M-position dataset)
 
-![v2 training curve](assets/curva_chess_v2_2d_r1.png)
+| | v1 `r8_final` | v2.0 (Stage 1) | v2.1 (Stage 2) |
+| :--- | :---: | :---: | :---: |
+| Params | 22.19M | **21.78M** | **21.78M** |
+| Training VRAM | 4.10 GB | **3.67 GB** | **3.67 GB** |
+| Val Loss | 5.2474 | 4.7991 | **4.7487** |
+| Top-1 policy accuracy | 24.89% | 30.94% | **31.20%** |
+| Lichess 10k Puzzles (depth-0) | 26.90% (1043 Elo) | 68.32% | **70.04% (1798 Elo)** |
+| Lichess Puzzles @ UCI-800 | — | — | **96.80% (2694 Elo)** |
+| Score vs SF 2400–2700 (30 games) | 18.5 / 30 | **29.5 / 30** | — |
+| Elo (MLE, SF `UCI_Elo`) | 2643 | **3120** (2850–3150 gauntlet) | — |
 
-v1 curves: [`r8_final`](assets/curva_chess_r8_final.png), [`r7_30m`](assets/curva_chess_r7_30m.png).
+The two SF `UCI_Elo` figures come from different tier sets (v1: 2400–2700, v2: 2850–3150) and are not a controlled like-for-like measurement. The direct like-for-like comparisons across architectures are the Lichess 10k depth-0 puzzle benchmark (`26.90% → 70.04%`, `+755` Puzzle Elo without search) and the score vs SF 2400–2700.
+
+### Training curves
+
+![v2.1 Stage 2 training curve](assets/curva_chess_v2_1_stage2.png)
+
+Stage 1 (`v2.0`): [`curva_chess_v2_2d_r1.png`](assets/curva_chess_v2_2d_r1.png). v1 curves: [`r8_final`](assets/curva_chess_r8_final.png), [`r7_30m`](assets/curva_chess_r7_30m.png).
 
 ### Games
 
@@ -73,6 +86,10 @@ cmake --build engine_native/build --config Release
 python test_encoding_parity.py          # 200/200 FEN token parity
 .\engine_native\minichess_uci.exe --perft
 
+# Reproduce Lichess puzzle benchmarks (depth-0 pure policy on 10k, and native C++20 UCI MCTS @ 800 sims)
+python eval_puzzles.py --run_name minichess_v2_2d_r1 --mode policy --n 10000
+python eval_puzzles.py --run_name minichess_v2_2d_r1 --mode uci --sims 800 --n 500
+
 # Reproduce the v2 gauntlets (optionally dump all games with --save_pgn games.pgn)
 python bench_elo.py --engine uci --run_name minichess_v2_2d_r1 --elos 2850,3000,3150 --games_per_elo 10 --sims 5000 --batch_size 32 --contempt 0.05 --save_pgn games.pgn
 ```
@@ -85,12 +102,12 @@ python bench_elo.py --engine uci --run_name minichess_v2_2d_r1 --elos 2850,3000,
 - **Input (69 tokens)**: 64 squares (side-to-move perspective, vertical flip for Black) + 4 castling tokens + 1 legal en-passant file token (`29` = none).
 - **Outputs**: 1,968-move canonical UCI policy logits + scalar win probability `value_wp`.
 - **`engine_native/chess.hpp`**: header-only BMI2 `_pext_u64` bitboard movegen, **`184.9M` Perft NPS**, incremental Zobrist hash, exact legal e.p. pin check.
-- **`engine_native/main.cpp`** (v2.0):
+- **`engine_native/main.cpp`** (v2.1):
   - FP16 ONNX Runtime CUDA Graphs, `CudaPinned` IoBinding, batch buckets `{1, 8, 16, 24, 32, 48, 64}`; PyTorch-vs-ONNX `max_err = 3.0e-4`; `200/200` FEN encoding parity.
   - **Lc0 dynamic `c_puct`**: `c_init + c_factor·ln((N + c_base + 1)/c_base)`, defaults `1.75 / 2.50 / 19652` (`CPuctInit`, `CPuctFactor`, `CPuctBase`).
-  - **Exact terminal / mate certainty propagation**: `PROVEN_WIN/LOSS/DRAW` propagated up the tree with shortest-mate preference; avoids stalemate traps (solves K+Q vs K mate-in-2 in 161 nodes).
-  - **Smart early stopping** (`EarlyStop`, default on, `go nodes N` only): stops once ≥40% of the budget is spent, `N1 > N2 + remaining` and `Q1 ≥ Q2 − 0.01`. On a forced queen recapture: **`-47.5%` nodes, `1.80x` speedup** (single position, same move chosen).
-  - 65,536-entry 4-way LRU transposition table, PUCT + FPU reduction, 2-fold repetition draw detection scored at `0.5 − contempt`, hash-verified tree reuse.
+  - **Exact terminal / mate certainty propagation**: `PROVEN_WIN/LOSS/DRAW` propagated up the tree with shortest-mate preference (solves K+Q vs K mate-in-2 in 161 nodes). `PROVEN_DRAW` is reserved strictly for real stalemate, insufficient material, 50-move rule, or actual 3-fold repetition; in-tree 2-fold repetitions stay `UNPROVEN` heuristic leaves at `0.5 − contempt` so they penalize shuffling without shutting off exploration on alternative branches.
+  - **Conservative smart early stopping** (`EarlyStop`, default on, `go nodes N` only): stops only once `sims_done ≥ 0.50 · max_nodes`, `N1 > N2 + remaining_nodes`, and either `Q1 ≥ Q2 + 0.015` or `N1 ≥ 0.80 · sims_done` — preserving fast cuts on forced recaptures without truncating tactical depth in balanced battles vs SF 3000/3150.
+  - 65,536-entry 4-way LRU transposition table, PUCT + FPU reduction, hash-verified tree reuse.
 
 ---
 
@@ -119,7 +136,7 @@ python bench_elo.py --engine uci --run_name minichess_v2_2d_r1 --elos 2850,3000,
 - `engine_native/` — C++20 UCI engine (`main.cpp`, `chess.hpp`, `CMakeLists.txt`, `uci_vocab.txt`)
 - `play_hostile.py` — local web UI (native UCI or Python MCTS)
 - `mcts_engine.py`, `trt_backend.py` — Python batched MCTS and CUDA Graph / TensorRT evaluator
-- `bench_elo.py`, `tournament_arena.py` — Stockfish `UCI_Elo` MLE benchmark (`--save_pgn`) and round-robin arena
+- `bench_elo.py`, `eval_puzzles.py`, `tournament_arena.py` — Stockfish `UCI_Elo` MLE benchmark (`--save_pgn`), Lichess 10k puzzle evaluator (`--mode {policy,uci}`), and round-robin arena
 - `export_onnx.py`, `test_encoding_parity.py` — FP16 ONNX exporter and 200-FEN parity test
 - `download_weights.py` — Hugging Face downloader (`--version {v2,v1}`)
 - `assets/`, `showcase_pgn/` — training curves and real PGNs
