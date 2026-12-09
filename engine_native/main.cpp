@@ -11,7 +11,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <filesystem>
+#include <functional>
 #include <fstream>
 #include <iomanip>
 #include <iostream>
@@ -49,6 +51,59 @@ fs::path get_executable_dir() {
     return fs::path(buf).parent_path();
 }
 
+void prepend_dll_directories(const std::vector<fs::path>& dirs) {
+    if (dirs.empty()) return;
+    SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
+    std::wstring prepend_path;
+    for (const auto& d : dirs) {
+        std::error_code ec;
+        fs::path abs_d = fs::weakly_canonical(d, ec);
+        std::wstring ws = (ec ? d : abs_d).wstring();
+        AddDllDirectory(ws.c_str());
+        if (!prepend_path.empty()) prepend_path += L";";
+        prepend_path += ws;
+    }
+
+    DWORD cur_len = GetEnvironmentVariableW(L"PATH", nullptr, 0);
+    std::wstring cur_path(cur_len > 0 ? cur_len : 0, L'\0');
+    if (cur_len > 0) {
+        GetEnvironmentVariableW(L"PATH", cur_path.data(), cur_len);
+        if (!cur_path.empty() && cur_path.back() == L'\0') cur_path.pop_back();
+    }
+    std::wstring new_path = prepend_path + L";" + cur_path;
+    SetEnvironmentVariableW(L"PATH", new_path.c_str());
+}
+
+void ensure_tensorrt_dll_search_paths() {
+    static std::once_flag trt_dll_once;
+    std::call_once(trt_dll_once, []() {
+        fs::path exe_dir = get_executable_dir();
+        fs::path repo_root = exe_dir.parent_path();
+        std::vector<fs::path> trt_dirs;
+
+        fs::path venv_trt = repo_root / ".venv" / "Lib" / "site-packages" / "tensorrt_libs";
+        if (fs::is_directory(venv_trt)) {
+            trt_dirs.push_back(venv_trt);
+        } else {
+            fs::path cwd_trt = fs::current_path() / ".venv" / "Lib" / "site-packages" / "tensorrt_libs";
+            if (fs::is_directory(cwd_trt)) trt_dirs.push_back(cwd_trt);
+        }
+
+        wchar_t trt_env[2048];
+        if (GetEnvironmentVariableW(L"TENSORRT_DIR", trt_env, 2048) > 0) {
+            fs::path trt_lib = fs::path(trt_env) / "lib";
+            if (fs::is_directory(trt_lib)) trt_dirs.push_back(trt_lib);
+            fs::path trt_bin = fs::path(trt_env) / "bin";
+            if (fs::is_directory(trt_bin)) trt_dirs.push_back(trt_bin);
+        }
+        if (fs::is_directory("C:/TensorRT/lib")) {
+            trt_dirs.emplace_back("C:/TensorRT/lib");
+        }
+
+        prepend_dll_directories(trt_dirs);
+    });
+}
+
 void configure_dll_search_paths() {
     fs::path exe_dir = get_executable_dir();
     fs::path repo_root = exe_dir.parent_path();
@@ -67,23 +122,7 @@ void configure_dll_search_paths() {
         if (fs::is_directory(cuda_bin)) extra_dirs.push_back(cuda_bin);
     }
 
-    SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
-    std::wstring prepend_path;
-    for (const auto& d : extra_dirs) {
-        std::wstring ws = d.wstring();
-        AddDllDirectory(ws.c_str());
-        if (!prepend_path.empty()) prepend_path += L";";
-        prepend_path += ws;
-    }
-
-    DWORD cur_len = GetEnvironmentVariableW(L"PATH", nullptr, 0);
-    std::wstring cur_path(cur_len > 0 ? cur_len : 0, L'\0');
-    if (cur_len > 0) {
-        GetEnvironmentVariableW(L"PATH", cur_path.data(), cur_len);
-        if (!cur_path.empty() && cur_path.back() == L'\0') cur_path.pop_back();
-    }
-    std::wstring new_path = prepend_path + L";" + cur_path;
-    SetEnvironmentVariableW(L"PATH", new_path.c_str());
+    prepend_dll_directories(extra_dirs);
 }
 
 // =============================================================================
@@ -405,7 +444,7 @@ public:
         clear_buckets();
     }
 
-    void load(const fs::path& model_path, bool prefer_trt = false) {
+    void load(const fs::path& model_path, bool prefer_trt = false, const fs::path& trt_cache_dir = {}) {
         if (!fs::is_regular_file(model_path)) {
             throw std::runtime_error("File modello ONNX non trovato: " + model_path.string());
         }
@@ -413,23 +452,48 @@ public:
         clear_buckets();
         session_.reset();
         pinned_alloc_.reset();
+        last_trt_error_.clear();
+        trt_fallback_used_ = false;
+
+        std::error_code ec;
+        fs::path canon_model = fs::weakly_canonical(model_path, ec);
+        if (ec) canon_model = model_path;
+        fs::path eff_cache_dir = trt_cache_dir.empty() ? canon_model.parent_path() : trt_cache_dir;
+        fs::path canon_cache = fs::weakly_canonical(eff_cache_dir, ec);
+        if (!ec) eff_cache_dir = canon_cache;
+
+        auto mark_loaded = [&]() {
+            loaded_path_ = canon_model;
+            loaded_prefer_trt_ = prefer_trt;
+            loaded_cache_dir_ = eff_cache_dir;
+        };
 
         if (prefer_trt) {
-            if (try_init_session(model_path, /*trt=*/true, /*cuda_graph=*/false)) {
-                loaded_path_ = fs::weakly_canonical(model_path);
+            ensure_tensorrt_dll_search_paths();
+            if (!eff_cache_dir.empty()) {
+                fs::create_directories(eff_cache_dir, ec);
+            }
+            // Tenta TensorRT EP V2 (prima con trt_cuda_graph_enable=1, poi senza)
+            if (try_init_session(canon_model, eff_cache_dir, /*use_trt=*/true, /*use_cuda_graph=*/true)) {
+                mark_loaded();
                 return;
             }
+            if (try_init_session(canon_model, eff_cache_dir, /*use_trt=*/true, /*use_cuda_graph=*/false)) {
+                mark_loaded();
+                return;
+            }
+            trt_fallback_used_ = true;
         }
 
         // 1) Tenta CUDA EP con CUDA Graphs + CudaPinned IoBinding (zero overhead lancio kernel WDDM)
-        if (try_init_session(model_path, /*trt=*/false, /*cuda_graph=*/true)) {
-            loaded_path_ = fs::weakly_canonical(model_path);
+        if (try_init_session(canon_model, eff_cache_dir, /*use_trt=*/false, /*use_cuda_graph=*/true)) {
+            mark_loaded();
             return;
         }
 
         // 2) Fallback CUDA EP standard con CudaPinned IoBinding
-        if (try_init_session(model_path, /*trt=*/false, /*cuda_graph=*/false)) {
-            loaded_path_ = fs::weakly_canonical(model_path);
+        if (try_init_session(canon_model, eff_cache_dir, /*use_trt=*/false, /*use_cuda_graph=*/false)) {
+            mark_loaded();
             return;
         }
 
@@ -438,20 +502,29 @@ public:
         cpu_opts.SetIntraOpNumThreads(2);
         cpu_opts.SetInterOpNumThreads(1);
         cpu_opts.SetGraphOptimizationLevel(GraphOptimizationLevel::ORT_ENABLE_ALL);
-        std::wstring wpath = model_path.wstring();
+        std::wstring wpath = canon_model.wstring();
         session_ = std::make_unique<Ort::Session>(env_, wpath.c_str(), cpu_opts);
         active_ep_ = "CPU";
         cuda_graph_on_ = false;
-        loaded_path_ = fs::weakly_canonical(model_path);
+        mark_loaded();
     }
 
-    [[nodiscard]] bool is_loaded_for(const fs::path& p) const {
+    [[nodiscard]] bool is_loaded_for(const fs::path& p, bool prefer_trt, const fs::path& trt_cache_dir) const {
         if (!session_) return false;
         std::error_code ec;
-        return fs::weakly_canonical(p, ec) == loaded_path_;
+        fs::path canon_p = fs::weakly_canonical(p, ec);
+        if (ec) canon_p = p;
+        fs::path eff_cache = trt_cache_dir.empty() ? canon_p.parent_path() : trt_cache_dir;
+        fs::path canon_cache = fs::weakly_canonical(eff_cache, ec);
+        if (!ec) eff_cache = canon_cache;
+        return canon_p == loaded_path_ &&
+               prefer_trt == loaded_prefer_trt_ &&
+               (!prefer_trt || eff_cache == loaded_cache_dir_);
     }
 
     [[nodiscard]] const std::string& active_ep() const noexcept { return active_ep_; }
+    [[nodiscard]] bool trt_fallback_used() const noexcept { return trt_fallback_used_; }
+    [[nodiscard]] const std::string& last_trt_error() const noexcept { return last_trt_error_; }
 
     void eval_raw(const int64_t* tokens_in, int batch_size, float* policy_out, float* wp_out) {
         if (!session_ || batch_size <= 0) return;
@@ -520,7 +593,12 @@ private:
         bucket_lut_.fill(-1);
     }
 
-    bool try_init_session(const fs::path& model_path, bool use_trt, bool use_cuda_graph) {
+    bool try_init_session(
+        const fs::path& model_path,
+        const fs::path& trt_cache_dir,
+        bool use_trt,
+        bool use_cuda_graph
+    ) {
         try {
             clear_buckets();
             session_.reset();
@@ -532,11 +610,32 @@ private:
             opts.SetGraphOptimizationLevel(GraphOptimizationLevel::ORT_ENABLE_ALL);
 
             if (use_trt) {
-                OrtTensorRTProviderOptions trt_opts{};
-                trt_opts.device_id = 0;
-                trt_opts.trt_fp16_enable = 1;
-                trt_opts.trt_max_workspace_size = 2ULL * 1024ULL * 1024ULL * 1024ULL;
-                opts.AppendExecutionProvider_TensorRT(trt_opts);
+                std::string cache_dir_utf8 = trt_cache_dir.string();
+                Ort::TensorRTProviderOptions trt_opts;
+                trt_opts.Update({
+                    {"device_id", "0"},
+                    {"trt_max_workspace_size", "2147483648"},
+                    {"trt_fp16_enable", "1"},
+                    {"trt_engine_cache_enable", "1"},
+                    {"trt_engine_cache_path", cache_dir_utf8},
+                    {"trt_timing_cache_enable", "1"},
+                    {"trt_timing_cache_path", cache_dir_utf8},
+                    {"trt_profile_min_shapes", "board_tokens:1x69"},
+                    {"trt_profile_opt_shapes", "board_tokens:32x69"},
+                    {"trt_profile_max_shapes", "board_tokens:64x69"},
+                    {"trt_cuda_graph_enable", use_cuda_graph ? "1" : "0"}
+                });
+                opts.AppendExecutionProvider_TensorRT_V2(*trt_opts);
+
+                // Fallback secondario CUDA EP per eventuali sotto-grafi non supportati da TRT
+                Ort::CUDAProviderOptions cuda_fallback_opts;
+                cuda_fallback_opts.Update({
+                    {"device_id", "0"},
+                    {"cudnn_conv_algo_search", "HEURISTIC"},
+                    {"do_copy_in_default_stream", "1"},
+                    {"enable_cuda_graph", "0"}
+                });
+                opts.AppendExecutionProvider_CUDA_V2(*cuda_fallback_opts);
             } else {
                 Ort::CUDAProviderOptions cuda_opts;
                 cuda_opts.Update({
@@ -550,8 +649,15 @@ private:
 
             std::wstring wpath = model_path.wstring();
             session_ = std::make_unique<Ort::Session>(env_, wpath.c_str(), opts);
+
+            if (use_trt && GetModuleHandleW(L"onnxruntime_providers_tensorrt.dll") == nullptr) {
+                throw std::runtime_error("onnxruntime_providers_tensorrt.dll non caricata nel processo");
+            }
+
             cuda_graph_on_ = (!use_trt && use_cuda_graph);
-            active_ep_ = use_trt ? "TensorRT" : (use_cuda_graph ? "CUDA+Graph" : "CUDA");
+            active_ep_ = use_trt
+                             ? (use_cuda_graph ? "TensorRT+Graph" : "TensorRT")
+                             : (use_cuda_graph ? "CUDA+Graph" : "CUDA");
 
             // Alloca memoria host DMA-pinned ("CudaPinned") e pre-cattura i grafi CUDA per ogni bucket
             Ort::MemoryInfo pinned_info("CudaPinned", OrtArenaAllocator, 0, OrtMemTypeCPUInput);
@@ -610,7 +716,24 @@ private:
                 bucket_lut_[bsz] = static_cast<int>(idx);
             }
             return true;
+        } catch (const std::exception& e) {
+            if (use_trt && last_trt_error_.empty()) {
+                last_trt_error_ = e.what();
+                for (char& ch : last_trt_error_) {
+                    if (ch == '\r' || ch == '\n') ch = ' ';
+                }
+                while (!last_trt_error_.empty() && last_trt_error_.back() == ' ') {
+                    last_trt_error_.pop_back();
+                }
+            }
+            clear_buckets();
+            session_.reset();
+            pinned_alloc_.reset();
+            return false;
         } catch (...) {
+            if (use_trt && last_trt_error_.empty()) {
+                last_trt_error_ = "errore sconosciuto durante init TensorRT EP";
+            }
             clear_buckets();
             session_.reset();
             pinned_alloc_.reset();
@@ -625,6 +748,10 @@ private:
     std::vector<BucketBinding> buckets_;
     std::array<int, MAX_BATCH + 1> bucket_lut_{};
     fs::path loaded_path_;
+    fs::path loaded_cache_dir_;
+    bool loaded_prefer_trt_ = false;
+    bool trt_fallback_used_ = false;
+    std::string last_trt_error_;
     std::string active_ep_ = "None";
     bool cuda_graph_on_ = false;
 };
@@ -792,6 +919,9 @@ public:
     void set_c_puct_base(float cb) { c_puct_base_ = std::max(1.0f, cb); }
     void set_fpu_reduction(float fpu) { fpu_reduction_ = std::clamp(fpu, 0.0f, 1.0f); }
     void set_early_stop(bool es) noexcept { early_stop_ = es; }
+    void set_move_overhead_ms(int ms) noexcept { move_overhead_ms_ = std::clamp(ms, 0, 5000); }
+    [[nodiscard]] int move_overhead_ms() const noexcept { return move_overhead_ms_; }
+
     void set_prefer_trt(bool trt) {
         if (trt != prefer_trt_) {
             prefer_trt_ = trt;
@@ -799,24 +929,53 @@ public:
         }
     }
 
+    void set_trt_cache_dir(const std::string& dir) {
+        std::string clean = dir;
+        if (clean == "<empty>" || clean == "<auto>") clean.clear();
+        if (clean != trt_cache_dir_str_) {
+            trt_cache_dir_str_ = clean;
+            if (prefer_trt_) force_reload_ = true;
+        }
+    }
+
     fs::path resolve_model_path() const {
-        fs::path p(model_path_str_);
-        if (fs::is_regular_file(p)) return p;
+        auto try_resolve = [](const std::string& rel_or_abs) -> fs::path {
+            fs::path p(rel_or_abs);
+            if (fs::is_regular_file(p)) return p;
+            fs::path repo_rel = get_executable_dir().parent_path() / p;
+            if (fs::is_regular_file(repo_rel)) return repo_rel;
+            return {};
+        };
+        if (fs::path r = try_resolve(model_path_str_); !r.empty()) return r;
+        if (fs::path fb = try_resolve("runs/minichess_v2_2d_r1/model_fp16.onnx"); !fb.empty()) return fb;
+        if (fs::path fb2 = try_resolve("runs/minichess_22m_r8_final/model_fp16.onnx"); !fb2.empty()) return fb2;
+        return fs::path(model_path_str_);
+    }
+
+    fs::path resolve_trt_cache_dir(const fs::path& resolved_model) const {
+        if (trt_cache_dir_str_.empty()) {
+            return resolved_model.parent_path();
+        }
+        fs::path p(trt_cache_dir_str_);
+        if (p.is_absolute() || fs::is_directory(p)) return p;
         fs::path repo_rel = get_executable_dir().parent_path() / p;
-        if (fs::is_regular_file(repo_rel)) return repo_rel;
+        if (fs::is_directory(repo_rel.parent_path()) || fs::is_directory(repo_rel)) return repo_rel;
         return p;
     }
 
     void ensure_ready() {
         fs::path resolved = resolve_model_path();
-        if (force_reload_ || !backend_.is_loaded_for(resolved)) {
-            backend_.load(resolved, prefer_trt_);
+        fs::path cache_dir = resolve_trt_cache_dir(resolved);
+        if (force_reload_ || !backend_.is_loaded_for(resolved, prefer_trt_, cache_dir)) {
+            backend_.load(resolved, prefer_trt_, cache_dir);
             force_reload_ = false;
             reset_tree(true);
         }
     }
 
     const std::string& active_ep() const noexcept { return backend_.active_ep(); }
+    [[nodiscard]] bool trt_fallback_used() const noexcept { return backend_.trt_fallback_used(); }
+    [[nodiscard]] const std::string& last_trt_error() const noexcept { return backend_.last_trt_error(); }
     [[nodiscard]] chess::Move last_chosen_move() const noexcept { return last_chosen_move_; }
     [[nodiscard]] bool double_buffer() const noexcept { return double_buffer_; }
     [[nodiscard]] bool early_stop() const noexcept { return early_stop_; }
@@ -830,6 +989,14 @@ public:
         last_chosen_move_ = chess::Move{};
         if (clear_cache) tt_.clear();
     }
+
+    struct SearchLimits {
+        int target_nodes = -1;
+        double soft_ms = -1.0;
+        double hard_ms = -1.0;
+        bool is_clock_tc = false;
+        bool infinite = false;
+    };
 
     struct SearchResult {
         chess::Move best_move{};
@@ -847,8 +1014,7 @@ public:
         uint64_t base_zhash,
         const std::vector<chess::Move>& game_moves,
         const std::unordered_map<uint64_t, int>& game_hash_counts_in,
-        int target_nodes,
-        int movetime_ms,
+        const SearchLimits& limits,
         std::atomic<bool>& stop_flag
     ) {
         auto t0 = std::chrono::steady_clock::now();
@@ -894,8 +1060,9 @@ public:
             return res;
         }
 
-        // 2. Mossa forzata unica (senza sprecare simulazioni se movetime o EarlyStop attivo)
-        if (root_legal.size() == 1 && (movetime_ms > 0 || early_stop_)) {
+        // 2. Mossa forzata unica (senza sprecare simulazioni se tempo limitato o EarlyStop attivo)
+        const bool has_time_budget = (limits.hard_ms > 0.0);
+        if (root_legal.size() == 1 && !limits.infinite && (has_time_budget || early_stop_)) {
             chess::Move only_mv = root_legal[0];
             float wp = 0.5f;
             if (MCTSNode* ch = root->find_child(only_mv); ch && ch->visits > 0) {
@@ -909,7 +1076,7 @@ public:
             res.win_prob = std::clamp(wp, 0.0f, 1.0f);
             res.total_sims = 1;
             res.total_evals = 1;
-            res.early_stopped = (target_nodes > 1);
+            res.early_stopped = (limits.target_nodes > 1 || has_time_budget);
             save_root_state(std::move(root), board, base_zhash, game_moves, game_hash_counts, only_mv);
             res.elapsed_ms = elapsed_since_ms(t0);
             return res;
@@ -939,24 +1106,35 @@ public:
             }
         }
 
-        const bool use_movetime = (movetime_ms > 0);
-        const double deadline_ms = use_movetime ? std::max(1.0, static_cast<double>(movetime_ms) - 4.0) : 1e18;
-        const int max_sims = (target_nodes > 0) ? target_nodes : (use_movetime ? 10'000'000 : 800);
+        // Guardia onda GPU (~8ms su budget normali, ~2ms su micro-budget) per rispettare rigorosamente hard_ms
+        const double wave_guard_ms = (limits.hard_ms > 40.0) ? 8.0 : 2.0;
+        const double hard_deadline_ms = has_time_budget ? std::max(2.0, limits.hard_ms - wave_guard_ms) : 1e18;
+        const double soft_deadline_ms = has_time_budget
+                                            ? std::min(std::max(2.0, limits.soft_ms), hard_deadline_ms)
+                                            : 1e18;
+        const int max_sims = (limits.target_nodes > 0)
+                                 ? limits.target_nodes
+                                 : ((has_time_budget || limits.infinite) ? 50'000'000 : 800);
 
         int sims_launched = 0;
         int sims_completed = 0;
         int max_seldepth = 1;
         bool early_stop_triggered = false;
+        bool time_stop_triggered = false;
         slots_[0].reset_cpu();
         slots_[1].reset_cpu();
         bool slot_active[2] = {false, false};
 
         auto should_continue = [&]() noexcept -> bool {
             if (stop_flag.load(std::memory_order_relaxed)) return false;
-            if (early_stop_triggered) return false;
+            if (early_stop_triggered || time_stop_triggered) return false;
             if (root->is_proven()) return false;
             if (sims_launched >= max_sims) return false;
-            if (use_movetime && elapsed_since_ms(t0) >= deadline_ms) return false;
+            if (has_time_budget) {
+                const double el = elapsed_since_ms(t0);
+                if (el >= hard_deadline_ms) return false;
+                if (!limits.is_clock_tc && el >= soft_deadline_ms) return false;
+            }
             return true;
         };
 
@@ -1141,8 +1319,15 @@ public:
                 cancel_virtual_loss(dp);
             }
 
-            if (!early_stop_triggered && can_early_stop(root.get(), sims_completed, max_sims, target_nodes)) {
+            if (!early_stop_triggered && can_early_stop(root.get(), sims_completed, max_sims, limits.target_nodes)) {
                 early_stop_triggered = true;
+            }
+            if (limits.is_clock_tc && !time_stop_triggered && !early_stop_triggered) {
+                bool is_es = false;
+                if (check_clock_wave_stop(root.get(), sims_completed, elapsed_since_ms(t0), soft_deadline_ms, hard_deadline_ms, is_es)) {
+                    time_stop_triggered = true;
+                    if (is_es) early_stop_triggered = true;
+                }
             }
 
             slot.count = static_cast<int>(slot.uniq.size());
@@ -1192,8 +1377,15 @@ public:
             slot.reset_cpu();
             slot_active[s] = false;
 
-            if (!early_stop_triggered && can_early_stop(root.get(), sims_completed, max_sims, target_nodes)) {
+            if (!early_stop_triggered && can_early_stop(root.get(), sims_completed, max_sims, limits.target_nodes)) {
                 early_stop_triggered = true;
+            }
+            if (limits.is_clock_tc && !time_stop_triggered && !early_stop_triggered) {
+                bool is_es = false;
+                if (check_clock_wave_stop(root.get(), sims_completed, elapsed_since_ms(t0), soft_deadline_ms, hard_deadline_ms, is_es)) {
+                    time_stop_triggered = true;
+                    if (is_es) early_stop_triggered = true;
+                }
             }
         };
 
@@ -1600,6 +1792,90 @@ private:
         return q_clear || dom_visits;
     }
 
+    // Controllo Time Management tra le onde GPU (soft_ms + EarlyStop + estensione su mosse incerte fino a hard_ms)
+    [[nodiscard]] bool check_clock_wave_stop(
+        const MCTSNode* root,
+        int sims_done,
+        double elapsed_ms,
+        double soft_deadline_ms,
+        double hard_deadline_ms,
+        bool& out_is_early_stop
+    ) const noexcept {
+        out_is_early_stop = false;
+        if (elapsed_ms >= hard_deadline_ms) return true;
+        if (root->legal_moves.size() <= 1) {
+            out_is_early_stop = true;
+            return true;
+        }
+
+        const MCTSNode* ch1 = nullptr;
+        const MCTSNode* ch2 = nullptr;
+        bool has_proven_draw = false;
+        for (const auto& ch_ptr : root->children) {
+            const MCTSNode* ch = ch_ptr.get();
+            if (ch->proven_state == ProvenState::PROVEN_DRAW) has_proven_draw = true;
+            if (!ch1 || ch->visits > ch1->visits ||
+                (ch->visits == ch1->visits && ch->prior > ch1->prior)) {
+                ch2 = ch1;
+                ch1 = ch;
+            } else if (!ch2 || ch->visits > ch2->visits ||
+                       (ch->visits == ch2->visits && ch->prior > ch2->prior)) {
+                ch2 = ch;
+            }
+        }
+
+        if (!ch1 || ch1->visits <= 0) {
+            return elapsed_ms >= soft_deadline_ms;
+        }
+
+        const int n1 = ch1->visits;
+        const int n2 = (ch2 != nullptr) ? ch2->visits : 0;
+        const double draw_q = static_cast<double>(std::clamp(0.5f - contempt_, 0.01f, 0.99f));
+        const double q1 = (ch1->proven_state == ProvenState::PROVEN_LOSS)
+                              ? 1.0
+                              : ((ch1->proven_state == ProvenState::PROVEN_WIN)
+                                     ? 0.0
+                                     : ((ch1->proven_state == ProvenState::PROVEN_DRAW)
+                                            ? draw_q
+                                            : (1.0 - ch1->value_sum / static_cast<double>(n1))));
+        double q2 = 0.0;
+        if (ch2 != nullptr && n2 > 0) {
+            if (ch2->proven_state == ProvenState::PROVEN_LOSS) q2 = 1.0;
+            else if (ch2->proven_state == ProvenState::PROVEN_WIN) q2 = 0.0;
+            else if (ch2->proven_state == ProvenState::PROVEN_DRAW) q2 = draw_q;
+            else q2 = 1.0 - ch2->value_sum / static_cast<double>(n2);
+        }
+
+        // 1) EarlyStop prima di soft_ms se una mossa domina nettamente visite e Q-value
+        if (early_stop_ && sims_done >= 64 && elapsed_ms >= 0.42 * soft_deadline_ms && elapsed_ms < soft_deadline_ms) {
+            const bool safe_state = (ch1->proven_state != ProvenState::PROVEN_WIN &&
+                                     ch1->proven_state != ProvenState::PROVEN_DRAW);
+            const bool safe_draw = (!has_proven_draw || q1 > draw_q);
+            if (safe_state && safe_draw &&
+                static_cast<double>(n1) >= 0.80 * static_cast<double>(sims_done) &&
+                n1 >= n2 * 3 + 32 &&
+                q1 >= q2 + 0.025) {
+                out_is_early_stop = true;
+                return true;
+            }
+        }
+
+        if (elapsed_ms < soft_deadline_ms) return false;
+
+        // 2) Raggiunto soft_ms: estende oltre soft_ms (fino a min(hard_deadline_ms, 1.65 * soft_deadline_ms))
+        //    solo in caso di reale instabilità tattica / sorpasso in corso (il 2° candidato ha Q nettamente
+        //    superiore al leader attuale ed è vicino nelle visite).
+        if (early_stop_ && n2 > 0) {
+            const bool tactical_overtake = (static_cast<double>(n1) < 1.25 * static_cast<double>(n2)) &&
+                                           (q2 > q1 + 0.020);
+            const double panic_cap_ms = std::min(hard_deadline_ms, soft_deadline_ms * 1.65);
+            if (tactical_overtake && elapsed_ms < panic_cap_ms) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     MCTSNode* select_child(MCTSNode* node, double node_draw_q, bool is_root = false) {
         const double tot_n = std::max(0.0, static_cast<double>(node->visits + node->virtual_loss) - 1.0);
         const double cpuct = compute_dynamic_cpuct(tot_n);
@@ -1867,10 +2143,12 @@ private:
     OnnxGpuBackend backend_;
     TranspositionTable tt_;
 
-    std::string model_path_str_ = "runs/minichess_22m_r8_final/model_fp16.onnx";
+    std::string model_path_str_ = "runs/minichess_v2_2d_r1/model_fp16.onnx";
+    std::string trt_cache_dir_str_;
     float mat_weight_ = 0.05f;
     float contempt_ = 0.05f;
     int batch_size_ = 32;
+    int move_overhead_ms_ = 100;
     bool double_buffer_ = false;
     float c_puct_init_ = 1.75f;
     float c_puct_factor_ = 2.50f;
@@ -2044,6 +2322,104 @@ void run_uci_loop() {
     NativeMCTSEngine engine;
     PositionState pos;
     std::atomic<bool> stop_flag{false};
+    std::atomic<bool> searching{false};
+    std::atomic<bool> search_is_infinite{false};
+    std::mutex cout_mtx;
+
+    // ------------------------------------------------------------------
+    // Worker di ricerca PERSISTENTE (un solo OS thread per tutta la vita del
+    // processo). ONNX Runtime CUDA EP alloca un PerThreadContext (cuDNN/cuBLAS
+    // handle + CUDA Graph) per ogni thread che chiama Run(): creare un nuovo
+    // std::thread a ogni "go" esauriva le risorse GPU dopo ~200 ricerche
+    // (CUDNN_STATUS_INTERNAL_ERROR su cudnnCreate). Tutte le chiamate ORT
+    // (ensure_ready + search) girano ora sempre su questo thread.
+    // ------------------------------------------------------------------
+    std::mutex job_mtx;
+    std::condition_variable job_cv;
+    std::function<void()> job;
+    bool job_pending = false;
+    bool job_running = false;
+    bool worker_quit = false;
+
+    std::thread search_thread([&]() noexcept {
+        for (;;) {
+            std::function<void()> j;
+            {
+                std::unique_lock<std::mutex> lk(job_mtx);
+                job_cv.wait(lk, [&] { return job_pending || worker_quit; });
+                if (!job_pending) return;  // worker_quit e nessun job residuo
+                j = std::move(job);
+                job = nullptr;
+                job_pending = false;
+                job_running = true;
+            }
+            try {
+                if (j) j();
+            } catch (...) {
+            }
+            {
+                std::lock_guard<std::mutex> lk(job_mtx);
+                job_running = false;
+            }
+            job_cv.notify_all();
+        }
+    });
+
+    auto wait_worker_idle = [&]() noexcept {
+        std::unique_lock<std::mutex> lk(job_mtx);
+        job_cv.wait(lk, [&] { return !job_pending && !job_running; });
+    };
+
+    auto post_job = [&](std::function<void()> fn) {
+        {
+            std::lock_guard<std::mutex> lk(job_mtx);
+            job = std::move(fn);
+            job_pending = true;
+        }
+        job_cv.notify_all();
+    };
+
+    auto run_on_worker_sync = [&](std::function<void()> fn) {
+        wait_worker_idle();
+        std::exception_ptr ep;
+        post_job([&]() {
+            try {
+                fn();
+            } catch (...) {
+                ep = std::current_exception();
+            }
+        });
+        wait_worker_idle();
+        if (ep) std::rethrow_exception(ep);
+    };
+
+    // Helper rigoroso: segnala stop e attende che la ricerca corrente sia finita
+    // prima di toccare engine/pos o lanciare una nuova ricerca.
+    auto join_search_thread = [&]() noexcept {
+        stop_flag.store(true, std::memory_order_release);
+        wait_worker_idle();
+        searching.store(false, std::memory_order_release);
+        search_is_infinite.store(false, std::memory_order_relaxed);
+    };
+
+    // RAII: stop + terminazione + join del worker anche su eccezione/uscita anticipata.
+    struct SearchThreadGuard {
+        std::function<void()> fn;
+        ~SearchThreadGuard() { fn(); }
+    } search_guard{[&]() noexcept {
+        join_search_thread();
+        {
+            std::lock_guard<std::mutex> lk(job_mtx);
+            worker_quit = true;
+        }
+        job_cv.notify_all();
+        if (search_thread.joinable()) {
+            try {
+                search_thread.join();
+            } catch (...) {
+            }
+        }
+    }};
 
     std::string line;
     while (std::getline(std::cin, line)) {
@@ -2055,10 +2431,15 @@ void run_uci_loop() {
         iss >> cmd;
         std::string cmd_l = to_lower_ascii(cmd);
 
+        try {
         if (cmd_l == "uci") {
+            std::lock_guard<std::mutex> lk(cout_mtx);
             std::cout << "id name MiniChess-22M Native C++20\n"
                       << "id author MiniChess Team\n"
-                      << "option name ModelPath type string default runs/minichess_22m_r8_final/model_fp16.onnx\n"
+                      << "option name ModelPath type string default runs/minichess_v2_2d_r1/model_fp16.onnx\n"
+                      << "option name Backend type combo default onnx var trt var onnx\n"
+                      << "option name TrtCacheDir type string default <empty>\n"
+                      << "option name MoveOverhead type spin default 100 min 0 max 5000\n"
                       << "option name MatWeight type string default 0.05\n"
                       << "option name Contempt type string default 0.05\n"
                       << "option name BatchSize type spin default 32 min 1 max 64\n"
@@ -2068,19 +2449,33 @@ void run_uci_loop() {
                       << "option name CPuctBase type string default 19652.0\n"
                       << "option name FPUReduction type string default 0.20\n"
                       << "option name EarlyStop type check default true\n"
-                      << "option name ExecutionProvider type combo default CUDA var CUDA var TensorRT\n"
                       << "uciok\n"
                       << std::flush;
         } else if (cmd_l == "isready") {
-            try {
-                engine.ensure_ready();
+            if (!searching.load(std::memory_order_acquire)) {
+                join_search_thread();
+                try {
+                    run_on_worker_sync([&]() { engine.ensure_ready(); });
+                    std::lock_guard<std::mutex> lk(cout_mtx);
+                    if (engine.trt_fallback_used()) {
+                        std::cout << "info string Backend=trt fallback to " << engine.active_ep()
+                                  << " (" << engine.last_trt_error() << ")\n";
+                    } else {
+                        std::cout << "info string Active EP: " << engine.active_ep() << "\n";
+                    }
+                    std::cout << "readyok\n" << std::flush;
+                } catch (const std::exception& e) {
+                    std::lock_guard<std::mutex> lk(cout_mtx);
+                    std::cout << "info string ERROR loading ONNX model: " << e.what() << "\n"
+                              << "readyok\n"
+                              << std::flush;
+                }
+            } else {
+                std::lock_guard<std::mutex> lk(cout_mtx);
                 std::cout << "readyok\n" << std::flush;
-            } catch (const std::exception& e) {
-                std::cout << "info string ERROR loading ONNX model: " << e.what() << "\n"
-                          << "readyok\n"
-                          << std::flush;
             }
         } else if (cmd_l == "setoption") {
+            join_search_thread();
             // Formato: setoption name <Name> [value <Value>]
             std::string tok;
             std::string opt_name, opt_val;
@@ -2111,6 +2506,13 @@ void run_uci_loop() {
             try {
                 if (name_l == "modelpath") {
                     if (!opt_val.empty()) engine.set_model_path(opt_val);
+                } else if (name_l == "backend" || name_l == "executionprovider") {
+                    std::string vl = to_lower_ascii(opt_val);
+                    engine.set_prefer_trt(vl == "trt" || vl == "tensorrt");
+                } else if (name_l == "trtcachedir") {
+                    engine.set_trt_cache_dir(opt_val);
+                } else if (name_l == "moveoverhead" || name_l == "move overhead") {
+                    engine.set_move_overhead_ms(std::stoi(opt_val));
                 } else if (name_l == "matweight") {
                     engine.set_mat_weight(std::stof(opt_val));
                 } else if (name_l == "contempt") {
@@ -2131,17 +2533,18 @@ void run_uci_loop() {
                 } else if (name_l == "earlystop") {
                     std::string vl = to_lower_ascii(opt_val);
                     engine.set_early_stop(vl == "true" || vl == "1" || vl == "on");
-                } else if (name_l == "executionprovider") {
-                    engine.set_prefer_trt(to_lower_ascii(opt_val) == "tensorrt");
                 }
             } catch (const std::exception& e) {
+                std::lock_guard<std::mutex> lk(cout_mtx);
                 std::cout << "info string Invalid option value for " << opt_name << ": " << e.what() << "\n"
                           << std::flush;
             }
         } else if (cmd_l == "ucinewgame") {
+            join_search_thread();
             engine.reset_tree(true);
             pos.set_startpos();
         } else if (cmd_l == "position") {
+            join_search_thread();
             std::string sub;
             iss >> sub;
             std::string sub_l = to_lower_ascii(sub);
@@ -2172,9 +2575,11 @@ void run_uci_loop() {
                 }
             }
         } else if (cmd_l == "go") {
+            join_search_thread();
+
             int nodes = -1;
             int movetime = -1;
-            int wtime = -1, btime = -1, winc = 0, binc = 0, movestogo = 30;
+            int wtime = -1, btime = -1, winc = 0, binc = 0, movestogo = -1;
             bool infinite = false;
 
             std::string tok;
@@ -2190,45 +2595,119 @@ void run_uci_loop() {
                 else if (tl == "infinite") infinite = true;
             }
 
-            if (nodes < 0 && movetime < 0 && !infinite) {
-                int rem = (pos.board.side == chess::WHITE) ? wtime : btime;
-                int inc = (pos.board.side == chess::WHITE) ? winc : binc;
-                if (rem > 0) {
-                    int mtg = std::max(10, movestogo);
-                    movetime = std::max(10, std::min(rem / 2, rem / mtg + (inc * 3) / 4));
+            NativeMCTSEngine::SearchLimits limits{};
+            limits.target_nodes = nodes;
+            limits.infinite = infinite;
+
+            if (!infinite) {
+                if (movetime > 0) {
+                    const double mv_d = static_cast<double>(movetime);
+                    const double max_ovh = static_cast<double>(std::max(4, engine.move_overhead_ms()));
+                    const double margin = std::clamp(mv_d * 0.05, 4.0, max_ovh);
+                    limits.hard_ms = std::max(5.0, mv_d - margin);
+                    limits.soft_ms = limits.hard_ms;
+                    limits.is_clock_tc = false;
                 } else {
-                    nodes = 800;
+                    const int time_left = (pos.board.side == chess::WHITE) ? wtime : btime;
+                    const int inc = std::max(0, (pos.board.side == chess::WHITE) ? winc : binc);
+                    if (time_left > 0) {
+                        const double tl = static_cast<double>(time_left);
+                        const double inc_d = static_cast<double>(inc);
+                        const double margin_ms = static_cast<double>(std::max(0, engine.move_overhead_ms()));
+                        const double div = (movestogo > 0)
+                                               ? std::min(26.0, static_cast<double>(std::max(2, movestogo)))
+                                               : 26.0;
+
+                        double soft_ms = tl / div + inc_d * 0.75;
+                        double hard_ms = std::min(tl / 4.0, std::max(50.0, tl - 120.0));
+                        if (tl > margin_ms + 15.0) {
+                            hard_ms = std::min(hard_ms, tl - margin_ms);
+                        } else {
+                            hard_ms = std::max(5.0, tl * 0.25);
+                        }
+                        soft_ms = std::clamp(soft_ms, 5.0, hard_ms);
+
+                        limits.soft_ms = soft_ms;
+                        limits.hard_ms = hard_ms;
+                        limits.is_clock_tc = true;
+                    } else if (limits.target_nodes <= 0) {
+                        limits.target_nodes = 800;
+                    }
                 }
             }
 
             stop_flag.store(false, std::memory_order_relaxed);
-            auto counts = pos.build_game_hash_counts();
-            auto res = engine.search(pos.board, pos.base_zhash, pos.moves, counts, nodes, movetime, stop_flag);
+            searching.store(true, std::memory_order_release);
+            search_is_infinite.store(infinite, std::memory_order_relaxed);
 
-            int ms_int = std::max(1, static_cast<int>(std::lround(res.elapsed_ms)));
-            int64_t nps = static_cast<int64_t>(std::llround(
-                static_cast<double>(res.total_sims) / std::max(1e-6, res.elapsed_ms / 1000.0)
-            ));
+            chess::Board search_board = pos.board;
+            uint64_t search_base_zh = pos.base_zhash;
+            std::vector<chess::Move> search_moves = pos.moves;
+            auto search_counts = pos.build_game_hash_counts();
 
-            std::cout << "info depth " << std::max(1, res.max_depth / 2)
-                      << " seldepth " << res.max_depth
-                      << " nodes " << res.total_sims
-                      << " nps " << nps
-                      << " time " << ms_int;
-            if (res.mate_score != 0) {
-                std::cout << " score mate " << res.mate_score;
-            } else {
-                std::cout << " score cp " << winprob_to_cp(res.win_prob);
-            }
-            std::cout << " pv " << res.best_move.uci() << "\n"
-                      << "bestmove " << res.best_move.uci() << "\n"
-                      << std::flush;
+            post_job([&, search_board, search_base_zh, search_moves = std::move(search_moves), search_counts = std::move(search_counts), limits]() {
+              // Fallback: mai "bestmove 0000" / righe vuote; messaggio su una sola riga.
+              auto emit_error = [&](std::string msg) {
+                  searching.store(false, std::memory_order_release);
+                  for (char& c : msg) {
+                      if (c == '\r' || c == '\n') c = ' ';
+                  }
+                  std::string bm = "0000";
+                  try {
+                      chess::Board fb = search_board;
+                      chess::MoveList ml;
+                      fb.generate_legal_moves(ml);
+                      if (ml.size() > 0) bm = ml[0].uci();
+                  } catch (...) {
+                  }
+                  try {
+                      std::lock_guard<std::mutex> lk(cout_mtx);
+                      std::cout << "info string ERROR search thread: " << msg << "\n"
+                                << "bestmove " << bm << "\n" << std::flush;
+                  } catch (...) {
+                  }
+              };
+              try {
+                auto res = engine.search(search_board, search_base_zh, search_moves, search_counts, limits, stop_flag);
+                searching.store(false, std::memory_order_release);
+
+                int ms_int = std::max(1, static_cast<int>(std::lround(res.elapsed_ms)));
+                int64_t nps = static_cast<int64_t>(std::llround(
+                    static_cast<double>(res.total_sims) / std::max(1e-6, res.elapsed_ms / 1000.0)
+                ));
+
+                std::lock_guard<std::mutex> lk(cout_mtx);
+                std::cout << "info depth " << std::max(1, res.max_depth / 2)
+                          << " seldepth " << res.max_depth
+                          << " nodes " << res.total_sims
+                          << " nps " << nps
+                          << " time " << ms_int;
+                if (res.mate_score != 0) {
+                    std::cout << " score mate " << res.mate_score;
+                } else {
+                    std::cout << " score cp " << winprob_to_cp(res.win_prob);
+                }
+                std::cout << " pv " << res.best_move.uci() << "\n"
+                          << "bestmove " << res.best_move.uci() << "\n"
+                          << std::flush;
+              } catch (const std::exception& e) {
+                emit_error(e.what());
+              } catch (...) {
+                emit_error("unknown exception");
+              }
+            });
         } else if (cmd_l == "stop") {
-            stop_flag.store(true, std::memory_order_relaxed);
+            join_search_thread();
         } else if (cmd_l == "quit" || cmd_l == "exit") {
+            join_search_thread();
             break;
         }
+        } catch (const std::exception& e) {
+            std::lock_guard<std::mutex> lk(cout_mtx);
+            std::cout << "info string ERROR handling '" << cmd_l << "': " << e.what() << "\n" << std::flush;
+        }
     }
+    join_search_thread();
 }
 
 int run_dump_tokens(std::string_view fen) {
@@ -2310,13 +2789,27 @@ int run_perft_suite() {
     return 0;
 }
 
-int run_micro_bench(int sims, int batch_size, const std::string& model_override, bool double_buf = false) {
+int run_micro_bench(
+    int sims,
+    int batch_size,
+    const std::string& model_override,
+    bool double_buf = false,
+    const std::string& backend_override = ""
+) {
     NativeMCTSEngine engine;
     if (!model_override.empty()) engine.set_model_path(model_override);
+    if (!backend_override.empty()) {
+        std::string bl = to_lower_ascii(backend_override);
+        engine.set_prefer_trt(bl == "trt" || bl == "tensorrt");
+    }
     engine.set_batch_size(batch_size);
     engine.set_double_buffer(double_buf);
     engine.set_early_stop(false);
     engine.ensure_ready();
+    if (engine.trt_fallback_used()) {
+        std::cout << "[WARN] TensorRT EP fallback -> " << engine.active_ep()
+                  << " (" << engine.last_trt_error() << ")\n";
+    }
 
     // Posizione di mediogioco tattico ricco (Siciliana Aperta) per misurare NPS reali senza scorciatoie banali
     const char* bench_fen = "r1bq1rk1/pp2ppbp/2np1np1/8/3NP3/2N1BP2/PPPQ2PP/R3KB1R w KQ - 3 9";
@@ -2327,12 +2820,16 @@ int run_micro_bench(int sims, int batch_size, const std::string& model_override,
     // 1 giro breve a freddo per stabilizzare frequenze clock GPU, poi reset completo di albero e TT
     {
         auto warm_counts = pos.build_game_hash_counts();
-        (void)engine.search(pos.board, pos.base_zhash, pos.moves, warm_counts, 128, -1, stop_flag);
+        NativeMCTSEngine::SearchLimits warm_lim{};
+        warm_lim.target_nodes = 128;
+        (void)engine.search(pos.board, pos.base_zhash, pos.moves, warm_counts, warm_lim, stop_flag);
         engine.reset_tree(true);
     }
 
     auto counts = pos.build_game_hash_counts();
-    auto res = engine.search(pos.board, pos.base_zhash, pos.moves, counts, sims, -1, stop_flag);
+    NativeMCTSEngine::SearchLimits bench_lim{};
+    bench_lim.target_nodes = sims;
+    auto res = engine.search(pos.board, pos.base_zhash, pos.moves, counts, bench_lim, stop_flag);
     double nps = static_cast<double>(res.total_sims) / std::max(1e-6, res.elapsed_ms / 1000.0);
     double eval_s = static_cast<double>(res.total_evals) / std::max(1e-6, res.elapsed_ms / 1000.0);
 
@@ -2381,7 +2878,8 @@ int main(int argc, char** argv) {
             int bs = (argc >= 4) ? std::atoi(argv[3]) : 32;
             std::string mp = (argc >= 5 && std::string_view(argv[4]) != "-") ? argv[4] : "";
             bool db = (argc >= 6) ? (std::atoi(argv[5]) != 0) : false;
-            return run_micro_bench(sims, bs, mp, db);
+            std::string be = (argc >= 7) ? argv[6] : "";
+            return run_micro_bench(sims, bs, mp, db, be);
         }
 
         run_uci_loop();
