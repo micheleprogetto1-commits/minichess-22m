@@ -1,11 +1,29 @@
-# MiniChessFormer-2D (v2.1)
+# MiniChessFormer-2D (v2.5)
+
+![MiniChessFormer-2D v2.5 Summary](assets/v2_5_summary_card.png)
 
 A **21.78M-parameter Chess Transformer** (`12L`, `d_model=384`, `12` heads, `d_head=32`, 2D Relative Positional Bias `225+35`, Lc0-style shared-projection Smolgen, ReLU² FFN) trained from scratch on a single **RTX 5050 Laptop GPU (8 GB, 3.67 GB VRAM)** — **5 hours** for `v2.0` Stage 1 (`0.88` epochs, `Val Loss 4.7991`) + **2.5 hours** Stage 2 fine-tuning for `v2.1` (`Val Loss 4.7487`, `Top-1 31.20%`).
 
 - **Lichess Puzzles (`eval_puzzles.py`)**: **`70.04%` solved (`1798 ± 12` Elo, `98.1% mateIn1`)** on `10,000` puzzles with **zero search** (pure depth-0 policy, vs `26.90%` / `1043` Elo for `v1` and `68.32%` independently verified on Reddit for `v2.0`), climbing to **`96.80%` (`484/500`, `2694 ± 105` Elo, `100% mateIn1/mateIn2`, `69.6%` on `2500+`)** at `800` native C++20 MCTS sims/move (~`0.10` s/move).
-- **Stockfish `UCI_LimitStrength` gauntlets**: **`+38 =22 -0` over 60 games** against Stockfish 2400–3150 (`5,000` sims, ~1.0 s/move; Stockfish at 0.05 s/move, 1 thread), for a pooled-tier estimate of **`3120 ± 137` Elo (MLE)** on the 2850–3150 gauntlet.
+- **Equal-Clock `fastchess` Gauntlet (v2.5, `60s+0.6s`, 5-piece Syzygy)**: **`5.5/12` (`45.8%`, `+3 =5 -4`)** vs `SF-3000-EqualClock` and **`2.0/10` (`20.0%`, `+0 =4 -6`)** vs `SF-3150-EqualClock`.
+- **Legacy Asymmetric Stockfish `UCI_LimitStrength` gauntlets (v2.0)**: **`+38 =22 -0` over 60 games** against Stockfish 2400–3150 (`5,000` sims, ~1.0 s/move; Stockfish at 0.05 s/move, 1 thread), for a pooled-tier estimate of **`3120 ± 137` Elo (MLE)** on the 2850–3150 gauntlet.
 
-No tablebases, no opening book beyond a 5-opening benchmark suite. v1 (`r8_final`, 22.19M, ~2643 Elo) is kept below for comparison.
+v2.5 adds native 5-piece Syzygy tablebases (Fathom C/C++ MSVC), UCI time management (`wtime/btime/winc/binc`), and a persistent inference worker thread. v1 (`r8_final`, 22.19M, ~2643 Elo) is kept below for comparison.
+
+---
+
+## Equal-Clock `fastchess` Gauntlet (`60s+0.6s`, concurrency 1, 5-piece Syzygy)
+
+Setup: `fastchess` tournament at `tc=60+0.6`, `concurrency=1`, 5-piece Syzygy tablebases, balanced EPD openings, 22 completed games ([`fastchess_equal_clock_summary.txt`](runs/minichess_v2_2d_r1/fastchess_equal_clock_summary.txt)).
+
+| Opponent | Score | % | W-D-L |
+| :--- | :---: | :---: | :---: |
+| `SF-3000-EqualClock` | **5.5 / 12** | **45.8%** | `+3 =5 -4` |
+| `SF-3150-EqualClock` | **2.0 / 10** | **20.0%** | `+0 =4 -6` |
+
+Selected games: [`showcase_pgn/v2_5_equal_clock_highlights.pgn`](showcase_pgn/v2_5_equal_clock_highlights.pgn).
+
+> **Equal clock vs. legacy 5k-node benchmark.** In the older v2.0 gauntlet below, MiniChessFormer ran at `5,000` sims (~1.0 s/move) while Stockfish `UCI_LimitStrength` was fixed at `0.05 s/move` — a ~20× time advantage that inflated the score (`+9 =21 -0` vs 2850–3150). Under symmetric `60s+0.6s` clocks, Stockfish gets full search time and exposes the real gap: MiniChessFormer is competitive with `SF-3000` (`45.8%`, 3 wins) and clearly behind `SF-3150` (`20.0%`, 4 draws, 0 wins).
 
 ---
 
@@ -109,6 +127,13 @@ python bench_elo.py --engine uci --run_name minichess_v2_2d_r1 --elos 2850,3000,
   - **Conservative smart early stopping** (`EarlyStop`, default on, `go nodes N` only): stops only once `sims_done ≥ 0.50 · max_nodes`, `N1 > N2 + remaining_nodes`, and either `Q1 ≥ Q2 + 0.015` or `N1 ≥ 0.80 · sims_done` — preserving fast cuts on forced recaptures without truncating tactical depth in balanced battles vs SF 3000/3150.
   - 65,536-entry 4-way LRU transposition table, PUCT + FPU reduction, hash-verified tree reuse.
 
+### 5-Piece Syzygy Tablebases (Fathom C/C++ MSVC) & UCI Time Management
+
+- **Syzygy Tablebases (Fathom C/C++ MSVC)**:
+  - **Root DTZ**: probed directly before search; when a ≤5-piece position hits the tablebases, the engine returns the optimal DTZ move in **`< 10 ms` with zero GPU calls**.
+  - **Leaf WDL**: probed inside MCTS leaf evaluation and fed directly into the MCTS Solver as exact `PROVEN_WIN / PROVEN_LOSS / PROVEN_DRAW` bounds, eliminating endgame horizon drift.
+- **UCI Time Management (`wtime/btime/winc/binc`)**: dynamic move-time allocation from remaining clock and increment, enabling real clock-controlled tournaments (`fastchess`) instead of fixed-node runs.
+
 ---
 
 ## Engineering & failure log
@@ -128,6 +153,10 @@ python bench_elo.py --engine uci --run_name minichess_v2_2d_r1 --elos 2850,3000,
 6. **2D inductive bias + Smolgen, and the MCTS solver (v2).**
    - Replacing flat positional handling with a 2D relative positional bias (`225+35`) and shared-projection Smolgen, with ReLU² FFN, lowered validation loss by **`-0.45`** (`5.2474 → 4.7991`) and raised Top-1 by **`+6.05%`** (`24.89% → 30.94%`) at fewer parameters and less VRAM, in a single 0.88-epoch run. In the 60-game gauntlet it had zero losses. Caveat: this is one training run and one seed; the architecture ablation was not isolated component by component.
    - The v1 engine could stumble into stalemate or drag won endgames to the ply cap because terminal knowledge was only backed up as averaged values. The proven-state solver plus shortest-mate preference addresses this; early stopping spends the saved nodes where the position is not forced. The early-stop speedup was measured on one forced-recapture position and the solver on one KQ vs K position; neither is a broad benchmark, and the effect of dynamic `c_puct` on Elo was not ablated.
+
+7. **ONNX Runtime cuDNN handle exhaustion.** Spawning a fresh `std::thread` on every UCI `go` command leaked/exhausted CUDA and cuDNN handles, crashing with `CUDNN_STATUS_INTERNAL_ERROR` after ~200 searches. Replacing per-`go` threads with a single persistent worker thread fixed the crash and raised puzzle throughput from **`2.6k` to `3.5k` NPS**.
+
+8. **TensorRT 11.5 & ModelOpt quantization on Blackwell (`sm_120`).** Building a native `model_fp16.plan` engine reached **`6,988` NPS (`+56%`)** while maintaining **`99.7%` Top-1** agreement (`199/200` puzzles @ 800 nodes). By contrast, ModelOpt `FP8` (`97.3%`) and `INT8` (`89.0%`) both failed the `99%` accuracy gate due to attention/Smolgen sensitivity. On the C++ integration side, ONNX Runtime 1.32's TensorRT EP links against `nvinfer_10.dll`, clashing with TensorRT 11.5's `nvinfer_11.dll`.
 
 ---
 

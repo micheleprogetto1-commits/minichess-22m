@@ -31,6 +31,7 @@
 #include <onnxruntime_cxx_api.h>
 
 #include "chess.hpp"
+#include "third_party/fathom/tbprobe.h"
 
 namespace fs = std::filesystem;
 
@@ -40,6 +41,8 @@ constexpr int SEQ_LEN = 69;
 constexpr int NUM_MOVES = 1968;
 constexpr int MAX_BATCH = 64;
 constexpr size_t TT_NUM_BUCKETS = 16384;  // 16384 * 4-way = 65536 posizioni in Zobrist TT
+constexpr uint16_t TB_PROVEN_PLY_BASE = 200;  // Distingue WDL Syzygy da matti esatti (0..199 plies)
+constexpr int TB_CP_WIN_BASE = 20000;         // Score UCI standard per vittorie/sconfitte Syzygy DTZ
 
 // =============================================================================
 // 1. RISOLUZIONE AUTOMATICA DLL CUDA 13 / cuDNN 9 / ONNX RUNTIME SU WINDOWS
@@ -123,6 +126,190 @@ void configure_dll_search_paths() {
     }
 
     prepend_dll_directories(extra_dirs);
+}
+
+// =============================================================================
+// 1b. SYZYGY TABLEBASES (FATHOM): INIT UNICO + MAPPING BITBOARD / EP / MOSSE
+// =============================================================================
+class SyzygyManager {
+public:
+    static SyzygyManager& instance() {
+        static SyzygyManager inst;
+        return inst;
+    }
+
+    // Auto-rileva `syzygy_5` nella directory di lavoro (con fallback alla root repo)
+    // ed esegue `tb_init` una sola volta se non ancora configurato.
+    void ensure_initialized() {
+        std::lock_guard<std::mutex> lk(mtx_);
+        if (initialized_) return;
+        initialized_ = true;
+        std::string detected = detect_default_path();
+        if (!detected.empty()) {
+            tb_init(detected.c_str());
+            active_path_ = std::move(detected);
+        }
+    }
+
+    // Aggiorna `SyzygyPath`: invoca `tb_init(path)` SOLO se il path effettivo cambia.
+    // Restituisce true se le tablebase sono state ricaricate.
+    bool set_path(const std::string& raw_val) {
+        std::lock_guard<std::mutex> lk(mtx_);
+        initialized_ = true;
+
+        std::string clean = raw_val;
+        while (!clean.empty() && std::isspace(static_cast<unsigned char>(clean.front()))) clean.erase(clean.begin());
+        while (!clean.empty() && std::isspace(static_cast<unsigned char>(clean.back()))) clean.pop_back();
+
+        std::string target;
+        if (clean.empty() || clean == "<empty>" || clean == "<auto>") {
+            target = detect_default_path();
+        } else if (clean == "none" || clean == "off" || clean == "<none>") {
+            target.clear();
+        } else {
+            target = normalize_multi_path(clean);
+        }
+
+        if (target == active_path_) {
+            return false;
+        }
+        tb_init(target.c_str());
+        active_path_ = std::move(target);
+        return true;
+    }
+
+    [[nodiscard]] std::string active_path() {
+        std::lock_guard<std::mutex> lk(mtx_);
+        return active_path_;
+    }
+
+private:
+    SyzygyManager() = default;
+
+    static std::string detect_default_path() {
+        std::error_code ec;
+        fs::path cwd_tb = fs::current_path(ec) / "syzygy_5";
+        if (!ec && fs::is_directory(cwd_tb, ec)) {
+            fs::path canon = fs::weakly_canonical(cwd_tb, ec);
+            return (ec ? cwd_tb : canon).string();
+        }
+        fs::path repo_tb = get_executable_dir().parent_path() / "syzygy_5";
+        if (fs::is_directory(repo_tb, ec)) {
+            fs::path canon = fs::weakly_canonical(repo_tb, ec);
+            return (ec ? repo_tb : canon).string();
+        }
+        return {};
+    }
+
+    static std::string normalize_multi_path(const std::string& raw) {
+        std::string out;
+        size_t start = 0;
+        while (start <= raw.size()) {
+            size_t sep = raw.find(';', start);
+            std::string part = (sep == std::string::npos) ? raw.substr(start) : raw.substr(start, sep - start);
+            while (!part.empty() && std::isspace(static_cast<unsigned char>(part.front()))) part.erase(part.begin());
+            while (!part.empty() && std::isspace(static_cast<unsigned char>(part.back()))) part.pop_back();
+            if (!part.empty()) {
+                std::error_code ec;
+                fs::path p(part);
+                if (!fs::is_directory(p, ec)) {
+                    fs::path repo_rel = get_executable_dir().parent_path() / p;
+                    if (fs::is_directory(repo_rel, ec)) p = repo_rel;
+                }
+                fs::path canon = fs::weakly_canonical(p, ec);
+                std::string s = (ec ? p : canon).string();
+                if (!out.empty()) out.push_back(';');
+                out += s;
+            }
+            if (sep == std::string::npos) break;
+            start = sep + 1;
+        }
+        return out;
+    }
+
+    std::mutex mtx_;
+    std::string active_path_;
+    bool initialized_ = false;
+};
+
+// Mappatura esatta chess::Board <-> Fathom:
+// - Case bitboard: entrambi usano A1=0 .. H1=7 .. A8=56 .. H8=63 (`1ULL << sq`).
+// - Colore al tratto: in chess.hpp WHITE=0, BLACK=1; Fathom richiede `turn = true` per White, `false` per Black.
+// - Casa en-passant: in chess.hpp `ep_sq == NO_SQ (64)` se assente e `[16..23]/[40..47]` solo se esiste
+//   cattura e.p. strettamente legale; Fathom richiede `0` quando assente, altrimenti l'indice casa `0..63`.
+inline unsigned fathom_ep_sq(const chess::Board& b) noexcept {
+    return (b.ep_sq != chess::NO_SQ) ? static_cast<unsigned>(b.ep_sq) : 0u;
+}
+
+inline chess::PieceType fathom_promo_to_pt(unsigned tb_promo) noexcept {
+    switch (tb_promo) {
+        case TB_PROMOTES_QUEEN:  return chess::QUEEN;
+        case TB_PROMOTES_ROOK:   return chess::ROOK;
+        case TB_PROMOTES_BISHOP: return chess::BISHOP;
+        case TB_PROMOTES_KNIGHT: return chess::KNIGHT;
+        default:                 return chess::NO_PIECE;
+    }
+}
+
+inline chess::Move match_fathom_move(const chess::MoveList& legal, unsigned tb_res) noexcept {
+    const int from = static_cast<int>(TB_GET_FROM(tb_res));
+    const int to = static_cast<int>(TB_GET_TO(tb_res));
+    const chess::PieceType promo = fathom_promo_to_pt(TB_GET_PROMOTES(tb_res));
+    for (chess::Move mv : legal) {
+        if (mv.from() == from && mv.to() == to && mv.promotion() == promo) {
+            return mv;
+        }
+    }
+    return chess::Move{};
+}
+
+inline unsigned probe_syzygy_leaf_wdl(const chess::Board& b) noexcept {
+    const unsigned max_pieces = TB_LARGEST;
+    if (max_pieces == 0 || b.cr != 0 || b.halfmove_clock != 0) {
+        return TB_RESULT_FAILED;
+    }
+    if (static_cast<unsigned>(std::popcount(b.occ())) > max_pieces) {
+        return TB_RESULT_FAILED;
+    }
+    return tb_probe_wdl(
+        b.color_bb[chess::WHITE],
+        b.color_bb[chess::BLACK],
+        b.piece_bb[chess::KING],
+        b.piece_bb[chess::QUEEN],
+        b.piece_bb[chess::ROOK],
+        b.piece_bb[chess::BISHOP],
+        b.piece_bb[chess::KNIGHT],
+        b.piece_bb[chess::PAWN],
+        0u,
+        0u,
+        fathom_ep_sq(b),
+        b.side == chess::WHITE
+    );
+}
+
+inline unsigned probe_syzygy_root_dtz(const chess::Board& b, unsigned* out_results) noexcept {
+    const unsigned max_pieces = TB_LARGEST;
+    if (max_pieces == 0 || b.cr != 0) {
+        return TB_RESULT_FAILED;
+    }
+    if (static_cast<unsigned>(std::popcount(b.occ())) > max_pieces) {
+        return TB_RESULT_FAILED;
+    }
+    return tb_probe_root(
+        b.color_bb[chess::WHITE],
+        b.color_bb[chess::BLACK],
+        b.piece_bb[chess::KING],
+        b.piece_bb[chess::QUEEN],
+        b.piece_bb[chess::ROOK],
+        b.piece_bb[chess::BISHOP],
+        b.piece_bb[chess::KNIGHT],
+        b.piece_bb[chess::PAWN],
+        static_cast<unsigned>(b.halfmove_clock),
+        0u,
+        fathom_ep_sq(b),
+        b.side == chess::WHITE,
+        out_results
+    );
 }
 
 // =============================================================================
@@ -869,6 +1056,7 @@ int round_gpu_bucket(int k) noexcept {
 class NativeMCTSEngine {
 public:
     NativeMCTSEngine() {
+        SyzygyManager::instance().ensure_initialized();
         worker_ = std::thread([this]() { gpu_worker_loop(); });
     }
 
@@ -935,6 +1123,12 @@ public:
         if (clean != trt_cache_dir_str_) {
             trt_cache_dir_str_ = clean;
             if (prefer_trt_) force_reload_ = true;
+        }
+    }
+
+    void set_syzygy_path(const std::string& path) {
+        if (SyzygyManager::instance().set_path(path)) {
+            reset_tree(true);
         }
     }
 
@@ -1006,6 +1200,9 @@ public:
         int total_evals = 0;
         int max_depth = 1;
         int mate_score = 0;  // >0 matto forzato in N mosse per noi, <0 matto subito in N mosse
+        int64_t tb_hits = 0;
+        int tb_cp_score = 0;
+        bool root_tb_hit = false;
         bool early_stopped = false;
     };
 
@@ -1018,7 +1215,7 @@ public:
         std::atomic<bool>& stop_flag
     ) {
         auto t0 = std::chrono::steady_clock::now();
-        ensure_ready();
+        SyzygyManager::instance().ensure_initialized();
 
         SearchResult res{};
         chess::Board board = root_board_in;
@@ -1031,6 +1228,106 @@ public:
             res.elapsed_ms = elapsed_since_ms(t0);
             return res;
         }
+
+        // 0. Root DTZ Syzygy (`tb_probe_root`) PRIMA di MCTS e SENZA GPU se `popcount <= TB_LARGEST` e `cr == 0`
+        if (TB_LARGEST > 0 && board.cr == 0 &&
+            static_cast<unsigned>(std::popcount(board.occ())) <= TB_LARGEST) {
+            unsigned tb_results[TB_MAX_MOVES];
+            unsigned tb_res = probe_syzygy_root_dtz(board, tb_results);
+            if (tb_res != TB_RESULT_FAILED &&
+                tb_res != TB_RESULT_CHECKMATE &&
+                tb_res != TB_RESULT_STALEMATE) {
+                chess::Move tb_mv = match_fathom_move(root_legal, tb_res);
+                if (!tb_mv.is_null()) {
+                    unsigned wdl = TB_GET_WDL(tb_res);
+                    unsigned dtz = TB_GET_DTZ(tb_res);
+
+                    // Se in vantaggio (TB_WIN / TB_CURSED_WIN), evita mosse non irreversibili che ripetono
+                    // una posizione gia' vista in partita quando esiste un'alternativa parimenti vincente.
+                    auto repeats_in_game = [&](chess::Move cand) noexcept -> bool {
+                        chess::UndoInfo u_rep;
+                        board.make_move(cand, u_rep);
+                        bool rep = false;
+                        if (board.halfmove_clock > 0) {
+                            auto it = game_hash_counts_in.find(board.zhash);
+                            rep = (it != game_hash_counts_in.end() && it->second >= 1);
+                        }
+                        board.unmake_move(cand, u_rep);
+                        return rep;
+                    };
+
+                    if ((wdl == TB_WIN || wdl == TB_CURSED_WIN) && repeats_in_game(tb_mv)) {
+                        chess::Move best_non_rep{};
+                        unsigned best_alt_dtz = UINT32_MAX;
+                        for (int idx = 0; idx < TB_MAX_MOVES && tb_results[idx] != TB_RESULT_FAILED; ++idx) {
+                            unsigned r = tb_results[idx];
+                            if (TB_GET_WDL(r) != wdl) continue;
+                            unsigned r_dtz = TB_GET_DTZ(r);
+                            if (wdl == TB_WIN && r_dtz + board.halfmove_clock > 100) continue;
+                            chess::Move cand = match_fathom_move(root_legal, r);
+                            if (cand.is_null() || repeats_in_game(cand)) continue;
+                            if (best_non_rep.is_null() || r_dtz < best_alt_dtz) {
+                                best_non_rep = cand;
+                                best_alt_dtz = r_dtz;
+                            }
+                        }
+                        if (!best_non_rep.is_null()) {
+                            tb_mv = best_non_rep;
+                            dtz = best_alt_dtz;
+                        }
+                    }
+
+                    chess::UndoInfo u_m1;
+                    board.make_move(tb_mv, u_m1);
+                    const bool is_imm_mate = board.is_checkmate();
+                    board.unmake_move(tb_mv, u_m1);
+
+                    res.best_move = tb_mv;
+                    res.root_tb_hit = true;
+                    res.tb_hits = 1;
+                    res.total_sims = 1;
+                    res.total_evals = 0;
+                    res.max_depth = 1;
+
+                    if (is_imm_mate) {
+                        res.mate_score = 1;
+                        res.win_prob = 1.0f;
+                    } else {
+                        const int clamped_dtz = static_cast<int>(std::min<unsigned>(dtz, 4095u));
+                        switch (wdl) {
+                            case TB_WIN:
+                                res.tb_cp_score = TB_CP_WIN_BASE - clamped_dtz;
+                                res.win_prob = 1.0f;
+                                break;
+                            case TB_CURSED_WIN:
+                                res.tb_cp_score = 1;
+                                res.win_prob = 0.51f;
+                                break;
+                            case TB_DRAW:
+                                res.tb_cp_score = 0;
+                                res.win_prob = 0.50f;
+                                break;
+                            case TB_BLESSED_LOSS:
+                                res.tb_cp_score = -1;
+                                res.win_prob = 0.49f;
+                                break;
+                            case TB_LOSS:
+                            default:
+                                res.tb_cp_score = -(TB_CP_WIN_BASE - clamped_dtz);
+                                res.win_prob = 0.0f;
+                                break;
+                        }
+                    }
+
+                    reset_tree(false);
+                    last_chosen_move_ = tb_mv;
+                    res.elapsed_ms = elapsed_since_ms(t0);
+                    return res;
+                }
+            }
+        }
+
+        ensure_ready();
 
         const uint64_t root_zh = board.zhash;
         const chess::Color root_color = board.side;
@@ -1271,41 +1568,65 @@ public:
                     if (board.is_insufficient_material()) {
                         node->mark_proven(ProvenState::PROVEN_DRAW, 0);
                         finish_backprop(path, draw_value_for_side(board.side, root_color));
-                    } else if (board.halfmove_clock < 100 && tt_.get(zh) != nullptr) {
-                        const auto* cached = tt_.get(zh);
-                        expand_node(node, cached->moves, cached->priors);
-                        finish_backprop(path, cached->wp);
                     } else {
-                        chess::MoveList legal_leaf;
-                        board.generate_legal_moves(legal_leaf);
-                        if (legal_leaf.empty()) {
-                            if (board.in_check()) {
-                                node->mark_proven(ProvenState::PROVEN_LOSS, 0);
-                                finish_backprop(path, 0.0f);
-                            } else {
+                        const bool can_probe_tb_leaf =
+                            (TB_LARGEST > 0 && board.cr == 0 && board.halfmove_clock == 0 &&
+                             static_cast<unsigned>(std::popcount(board.occ())) <= TB_LARGEST);
+
+                        if (!can_probe_tb_leaf && board.halfmove_clock < 100 && tt_.get(zh) != nullptr) {
+                            const auto* cached = tt_.get(zh);
+                            expand_node(node, cached->moves, cached->priors);
+                            finish_backprop(path, cached->wp);
+                        } else {
+                            chess::MoveList legal_leaf;
+                            board.generate_legal_moves(legal_leaf);
+                            if (legal_leaf.empty()) {
+                                if (board.in_check()) {
+                                    node->mark_proven(ProvenState::PROVEN_LOSS, 0);
+                                    finish_backprop(path, 0.0f);
+                                } else {
+                                    node->mark_proven(ProvenState::PROVEN_DRAW, 0);
+                                    finish_backprop(path, draw_value_for_side(board.side, root_color));
+                                }
+                            } else if (board.halfmove_clock >= 100) {
                                 node->mark_proven(ProvenState::PROVEN_DRAW, 0);
                                 finish_backprop(path, draw_value_for_side(board.side, root_color));
-                            }
-                        } else if (board.halfmove_clock >= 100) {
-                            node->mark_proven(ProvenState::PROVEN_DRAW, 0);
-                            finish_backprop(path, draw_value_for_side(board.side, root_color));
-                        } else if (has_mate_in_one(board, legal_leaf)) {
-                            node->mark_proven(ProvenState::PROVEN_WIN, 1);
-                            finish_backprop(path, 1.0f);
-                        } else {
-                            int uidx = 0;
-                            if (auto it_zh = slot.zh_to_idx.find(zh); it_zh != slot.zh_to_idx.end()) {
-                                uidx = it_zh->second;
+                            } else if (has_mate_in_one(board, legal_leaf)) {
+                                node->mark_proven(ProvenState::PROVEN_WIN, 1);
+                                finish_backprop(path, 1.0f);
                             } else {
-                                uidx = static_cast<int>(slot.uniq.size());
-                                slot.zh_to_idx[zh] = uidx;
-                                board.encode_tokens(&slot.tokens[static_cast<size_t>(uidx) * SEQ_LEN]);
-                                float m_wp = (mat_weight_ != 0.0f) ? board.material_wp() : 0.5f;
-                                slot.uniq.push_back(UniqueLeafReq{zh, board, legal_leaf, m_wp});
+                                const unsigned tb_wdl = can_probe_tb_leaf ? probe_syzygy_leaf_wdl(board) : TB_RESULT_FAILED;
+                                if (tb_wdl != TB_RESULT_FAILED) {
+                                    ++res.tb_hits;
+                                    if (tb_wdl == TB_WIN) {
+                                        node->mark_proven(ProvenState::PROVEN_WIN, TB_PROVEN_PLY_BASE);
+                                        finish_backprop(path, 1.0f);
+                                    } else if (tb_wdl == TB_LOSS) {
+                                        node->mark_proven(ProvenState::PROVEN_LOSS, TB_PROVEN_PLY_BASE);
+                                        finish_backprop(path, 0.0f);
+                                    } else {
+                                        node->mark_proven(ProvenState::PROVEN_DRAW, 0);
+                                        finish_backprop(path, draw_value_for_side(board.side, root_color));
+                                    }
+                                } else if (const auto* cached = (board.halfmove_clock < 100) ? tt_.get(zh) : nullptr) {
+                                    expand_node(node, cached->moves, cached->priors);
+                                    finish_backprop(path, cached->wp);
+                                } else {
+                                    int uidx = 0;
+                                    if (auto it_zh = slot.zh_to_idx.find(zh); it_zh != slot.zh_to_idx.end()) {
+                                        uidx = it_zh->second;
+                                    } else {
+                                        uidx = static_cast<int>(slot.uniq.size());
+                                        slot.zh_to_idx[zh] = uidx;
+                                        board.encode_tokens(&slot.tokens[static_cast<size_t>(uidx) * SEQ_LEN]);
+                                        float m_wp = (mat_weight_ != 0.0f) ? board.material_wp() : 0.5f;
+                                        slot.uniq.push_back(UniqueLeafReq{zh, board, legal_leaf, m_wp});
+                                    }
+                                    node->in_flight_slot = static_cast<int8_t>(s);
+                                    slot.leaf_to_idx[node] = uidx;
+                                    slot.paths.push_back(PendingPath{std::move(path), node, uidx});
+                                }
                             }
-                            node->in_flight_slot = static_cast<int8_t>(s);
-                            slot.leaf_to_idx[node] = uidx;
-                            slot.paths.push_back(PendingPath{std::move(path), node, uidx});
                         }
                     }
                 }
@@ -1548,8 +1869,10 @@ public:
         if (best_win_ch) {
             res.best_move = best_win_ch->move;
             res.win_prob = 1.0f;
-            int plies = static_cast<int>(best_win_ch->mate_plies) + 1;
-            res.mate_score = (plies + 1) / 2;
+            if (best_win_ch->mate_plies < TB_PROVEN_PLY_BASE) {
+                int plies = static_cast<int>(best_win_ch->mate_plies) + 1;
+                res.mate_score = (plies + 1) / 2;
+            }
         } else if (best_draw_ch) {
             if (best_winning_unproven_ch) {
                 res.best_move = best_winning_unproven_ch->move;
@@ -1571,8 +1894,10 @@ public:
         } else if (best_loss_ch) {
             res.best_move = best_loss_ch->move;
             res.win_prob = 0.0f;
-            int plies = static_cast<int>(best_loss_ch->mate_plies) + 1;
-            res.mate_score = -((plies + 1) / 2);
+            if (best_loss_ch->mate_plies < TB_PROVEN_PLY_BASE) {
+                int plies = static_cast<int>(best_loss_ch->mate_plies) + 1;
+                res.mate_score = -((plies + 1) / 2);
+            }
         } else if (!root->legal_moves.empty()) {
             res.best_move = root->legal_moves[0];
             res.win_prob = (root->visits > 0) ? static_cast<float>(root->value_sum / root->visits) : 0.5f;
@@ -2439,6 +2764,7 @@ void run_uci_loop() {
                       << "option name ModelPath type string default runs/minichess_v2_2d_r1/model_fp16.onnx\n"
                       << "option name Backend type combo default onnx var trt var onnx\n"
                       << "option name TrtCacheDir type string default <empty>\n"
+                      << "option name SyzygyPath type string default <empty>\n"
                       << "option name MoveOverhead type spin default 100 min 0 max 5000\n"
                       << "option name MatWeight type string default 0.05\n"
                       << "option name Contempt type string default 0.05\n"
@@ -2511,6 +2837,8 @@ void run_uci_loop() {
                     engine.set_prefer_trt(vl == "trt" || vl == "tensorrt");
                 } else if (name_l == "trtcachedir") {
                     engine.set_trt_cache_dir(opt_val);
+                } else if (name_l == "syzygypath") {
+                    engine.set_syzygy_path(opt_val);
                 } else if (name_l == "moveoverhead" || name_l == "move overhead") {
                     engine.set_move_overhead_ms(std::stoi(opt_val));
                 } else if (name_l == "matweight") {
@@ -2677,19 +3005,37 @@ void run_uci_loop() {
                 ));
 
                 std::lock_guard<std::mutex> lk(cout_mtx);
-                std::cout << "info depth " << std::max(1, res.max_depth / 2)
-                          << " seldepth " << res.max_depth
-                          << " nodes " << res.total_sims
-                          << " nps " << nps
-                          << " time " << ms_int;
-                if (res.mate_score != 0) {
-                    std::cout << " score mate " << res.mate_score;
+                if (res.root_tb_hit) {
+                    std::cout << "info depth 1";
+                    if (res.mate_score != 0) {
+                        std::cout << " score mate " << res.mate_score;
+                    } else {
+                        std::cout << " score cp " << res.tb_cp_score;
+                    }
+                    std::cout << " seldepth 1"
+                              << " nodes " << res.total_sims
+                              << " nps " << nps
+                              << " time " << ms_int
+                              << " tbhits " << res.tb_hits
+                              << " pv " << res.best_move.uci() << "\n"
+                              << "bestmove " << res.best_move.uci() << "\n"
+                              << std::flush;
                 } else {
-                    std::cout << " score cp " << winprob_to_cp(res.win_prob);
+                    std::cout << "info depth " << std::max(1, res.max_depth / 2)
+                              << " seldepth " << res.max_depth
+                              << " nodes " << res.total_sims
+                              << " nps " << nps
+                              << " time " << ms_int;
+                    if (res.mate_score != 0) {
+                        std::cout << " score mate " << res.mate_score;
+                    } else {
+                        std::cout << " score cp " << winprob_to_cp(res.win_prob);
+                    }
+                    std::cout << " tbhits " << res.tb_hits
+                              << " pv " << res.best_move.uci() << "\n"
+                              << "bestmove " << res.best_move.uci() << "\n"
+                              << std::flush;
                 }
-                std::cout << " pv " << res.best_move.uci() << "\n"
-                          << "bestmove " << res.best_move.uci() << "\n"
-                          << std::flush;
               } catch (const std::exception& e) {
                 emit_error(e.what());
               } catch (...) {

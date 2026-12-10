@@ -10,9 +10,9 @@ import chess
 import chess.engine
 import numpy as np
 
-from mcts_engine import extract_legal_logits
-from minichess import BASE_DIR, RUNS_DIR
-from trt_backend import FastChessEvaluator
+from mcts_engine import BatchedMCTSEngine, extract_legal_logits
+from minichess import BASE_DIR, NUM_MOVES, RUNS_DIR, SEQ_LEN
+from trt_backend import FastChessEvaluator, encode_board_fast
 
 
 RATING_BUCKETS = [
@@ -263,6 +263,206 @@ def eval_policy_mode(
         "total_ai_moves": total_ai_evals,
         "total_nodes": total_ai_evals,
         "backend": active_backend,
+    }
+
+
+class TensorRTPlanEvaluator:
+    """Valutatore TensorRT 11.5 (.plan) con CUDA Graphs per BatchedMCTSEngine."""
+
+    BUCKETS = (1, 8, 16, 24, 32, 48, 64)
+
+    def __init__(self, plan_path: Path, mat_weight: float = 0.05):
+        import tensorrt as trt
+        import torch
+
+        self._torch = torch
+        self._trt = trt
+        self.plan_path = Path(plan_path).resolve()
+        if not self.plan_path.is_file():
+            raise FileNotFoundError(f"File TensorRT .plan non trovato: {self.plan_path}")
+        self.mat_weight = float(mat_weight)
+        self.backend = f"trt_plan({self.plan_path.name})"
+
+        dtype_map = {
+            trt.DataType.FLOAT: torch.float32,
+            trt.DataType.HALF: torch.float16,
+            trt.DataType.INT32: torch.int32,
+            trt.DataType.INT64: torch.int64,
+            trt.DataType.BOOL: torch.bool,
+        }
+        if hasattr(trt.DataType, "BF16"):
+            dtype_map[trt.DataType.BF16] = torch.bfloat16
+
+        self._logger = trt.Logger(trt.Logger.WARNING)
+        self._runtime = trt.Runtime(self._logger)
+        self._engine = self._runtime.deserialize_cuda_engine(self.plan_path.read_bytes())
+        self._ctx = self._engine.create_execution_context()
+        self._stream = torch.cuda.Stream()
+        self._in_dt = dtype_map[self._engine.get_tensor_dtype("board_tokens")]
+        self._graphs: dict[int, tuple] = {}
+
+        for bs in self.BUCKETS:
+            x = torch.zeros((bs, SEQ_LEN), dtype=self._in_dt, device="cuda")
+            self._ctx.set_input_shape("board_tokens", (bs, SEQ_LEN))
+            self._ctx.set_tensor_address("board_tokens", x.data_ptr())
+            outs = {}
+            for idx in range(self._engine.num_io_tensors):
+                name = self._engine.get_tensor_name(idx)
+                if name == "board_tokens":
+                    continue
+                shape = tuple(self._ctx.get_tensor_shape(name))
+                dt = dtype_map[self._engine.get_tensor_dtype(name)]
+                t = torch.empty(shape, dtype=dt, device="cuda")
+                self._ctx.set_tensor_address(name, t.data_ptr())
+                outs[name] = t
+            with torch.cuda.stream(self._stream):
+                for _ in range(3):
+                    self._ctx.execute_async_v3(torch.cuda.current_stream().cuda_stream)
+            self._stream.synchronize()
+            g = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(g, stream=self._stream):
+                self._ctx.execute_async_v3(torch.cuda.current_stream().cuda_stream)
+            self._stream.synchronize()
+            self._graphs[bs] = (g, x, outs["policy_logits"], outs["value_wp"])
+
+    @staticmethod
+    def _pick_bucket(n: int) -> int:
+        for b in TensorRTPlanEvaluator.BUCKETS:
+            if n <= b:
+                return b
+        return 64
+
+    @staticmethod
+    def _material_wp(board: chess.Board) -> float:
+        vals = {chess.PAWN: 1, chess.KNIGHT: 3, chess.BISHOP: 3, chess.ROOK: 5, chess.QUEEN: 9}
+        w_mat = sum(len(board.pieces(pt, chess.WHITE)) * v for pt, v in vals.items())
+        b_mat = sum(len(board.pieces(pt, chess.BLACK)) * v for pt, v in vals.items())
+        diff = (w_mat - b_mat) if board.turn == chess.WHITE else (b_mat - w_mat)
+        return 1.0 / (1.0 + math.exp(-0.25 * diff))
+
+    def eval_boards(self, boards: list[chess.Board], deduplicate: bool = False) -> tuple[np.ndarray, np.ndarray]:
+        n = len(boards)
+        if n == 0:
+            return np.empty((0, NUM_MOVES), dtype=np.float32), np.empty((0,), dtype=np.float32)
+
+        pol_out = np.empty((n, NUM_MOVES), dtype=np.float32)
+        val_out = np.empty((n,), dtype=np.float32)
+        torch = self._torch
+
+        for start in range(0, n, 64):
+            chunk = boards[start : start + 64]
+            m = len(chunk)
+            bs = self._pick_bucket(m)
+            g, x_buf, p_buf, v_buf = self._graphs[bs]
+            tok = np.zeros((bs, SEQ_LEN), dtype=np.int64)
+            for i, b in enumerate(chunk):
+                enc = encode_board_fast(b)
+                tok[i] = enc[0] if isinstance(enc, tuple) else enc
+            with torch.cuda.stream(self._stream):
+                x_buf.copy_(torch.from_numpy(tok).to(dtype=self._in_dt))
+                g.replay()
+            self._stream.synchronize()
+            pol_out[start : start + m] = p_buf[:m].float().cpu().numpy()
+            wp = v_buf[:m].float().cpu().numpy()
+            if self.mat_weight > 0.0:
+                for i, b in enumerate(chunk):
+                    wp[i] = (1.0 - self.mat_weight) * wp[i] + self.mat_weight * self._material_wp(b)
+            val_out[start : start + m] = wp
+
+        return pol_out, val_out
+
+    def close(self) -> None:
+        self._graphs.clear()
+        self._ctx = None
+        self._engine = None
+        self._runtime = None
+
+
+def eval_trt_plan_mcts_mode(
+    puzzles: list[dict],
+    run_name: str,
+    trt_path: Path,
+    sims: int = 800,
+    batch_size: int = 32,
+) -> dict:
+    """Valuta un file TensorRT 11.5 (.plan) via BatchedMCTSEngine sui puzzle Lichess."""
+    evaluator = TensorRTPlanEvaluator(trt_path, mat_weight=0.05)
+    engine = BatchedMCTSEngine(
+        run_name=run_name,
+        backend="trt",
+        batch_size=batch_size,
+        mat_weight=0.05,
+        evaluator=evaluator,
+    )
+
+    n_puzzles = len(puzzles)
+    solved = [False] * n_puzzles
+    move1_ok = [False] * n_puzzles
+    ai_is_white = [True] * n_puzzles
+    total_ai_moves = 0
+    total_nodes = 0
+
+    t0 = time.perf_counter()
+    log_every = max(1, min(100, n_puzzles // 5))
+    try:
+        for idx, p in enumerate(puzzles):
+            engine.reset_tree(clear_cache=True)
+            board = chess.Board(p["fen"])
+            moves = [chess.Move.from_uci(u) for u in p["moves"]]
+            board.push(moves[0])
+            ai_is_white[idx] = (board.turn == chess.WHITE)
+
+            step_idx = 1
+            puzzle_solved = False
+            while step_idx < len(moves):
+                chosen, _, _, evals = engine.choose_move(board, simulations=sims)
+                total_ai_moves += 1
+                total_nodes += max(sims, int(evals))
+
+                expected = moves[step_idx]
+                if chosen is None or chosen not in board.legal_moves:
+                    is_ok, is_mate = False, False
+                else:
+                    is_ok, is_mate = _check_move_correct(board, chosen, expected)
+
+                if step_idx == 1:
+                    move1_ok[idx] = is_ok
+                if not is_ok:
+                    break
+                if is_mate or (step_idx + 1 >= len(moves)):
+                    puzzle_solved = True
+                    break
+
+                board.push(expected)
+                board.push(moves[step_idx + 1])
+                step_idx += 2
+                if step_idx >= len(moves):
+                    puzzle_solved = True
+                    break
+
+            solved[idx] = puzzle_solved
+            done = idx + 1
+            if done % log_every == 0 or done == n_puzzles:
+                cur_solved = sum(1 for s in solved[:done] if s)
+                dt = max(time.perf_counter() - t0, 1e-9)
+                print(
+                    f"  [TRT-MCTS] {done:5d}/{n_puzzles} | Risolti: {cur_solved}/{done} "
+                    f"({100.0 * cur_solved / done:5.1f}%) | {dt:6.1f}s ({done / dt:5.2f} puz/s)",
+                    flush=True,
+                )
+        elapsed_s = time.perf_counter() - t0
+    finally:
+        engine.close()
+        gc.collect()
+
+    return {
+        "solved": solved,
+        "move1_ok": move1_ok,
+        "ai_is_white": ai_is_white,
+        "elapsed_s": elapsed_s,
+        "total_ai_moves": total_ai_moves,
+        "total_nodes": total_nodes,
+        "backend": evaluator.backend,
     }
 
 
@@ -540,9 +740,15 @@ def main() -> None:
     parser.add_argument(
         "--backend",
         type=str,
-        default="cudagraph",
-        choices=["cudagraph", "trt", "eager"],
-        help="Backend inferenza PyTorch per modalità policy (default: cudagraph)",
+        default=None,
+        choices=["onnx", "trt", "cudagraph", "eager"],
+        help="Backend inferenza: {onnx,trt} in modalità uci (default: onnx); {cudagraph,trt,eager} in policy (default: cudagraph)",
+    )
+    parser.add_argument(
+        "--trt_path",
+        type=str,
+        default=None,
+        help="Percorso esplicito al file TensorRT .plan quando --backend trt",
     )
     parser.add_argument(
         "--uci_exe",
@@ -569,23 +775,41 @@ def main() -> None:
         raise RuntimeError("Nessun puzzle caricato.")
 
     if args.mode == "policy":
+        policy_backend = args.backend if args.backend in ("cudagraph", "trt", "eager") else "cudagraph"
         eval_out = eval_policy_mode(
             puzzles=puzzles,
             run_name=args.run_name,
             batch_size=batch_size,
-            backend=args.backend,
+            backend=policy_backend,
             n_loops=args.n_loops,
         )
     else:
-        eval_out = eval_uci_mode(
-            puzzles=puzzles,
-            run_name=args.run_name,
-            sims=args.sims,
-            batch_size=batch_size,
-            early_stop=args.early_stop,
-            uci_exe_path=Path(args.uci_exe),
-            n_loops=args.n_loops,
-        )
+        uci_backend = args.backend or ("trt" if args.trt_path else "onnx")
+        if uci_backend == "trt":
+            trt_plan = (
+                Path(args.trt_path)
+                if args.trt_path
+                else (RUNS_DIR / args.run_name / "model_fp16.plan")
+            )
+            if not trt_plan.is_absolute():
+                trt_plan = BASE_DIR / trt_plan
+            eval_out = eval_trt_plan_mcts_mode(
+                puzzles=puzzles,
+                run_name=args.run_name,
+                trt_path=trt_plan,
+                sims=args.sims,
+                batch_size=batch_size,
+            )
+        else:
+            eval_out = eval_uci_mode(
+                puzzles=puzzles,
+                run_name=args.run_name,
+                sims=args.sims,
+                batch_size=batch_size,
+                early_stop=args.early_stop,
+                uci_exe_path=Path(args.uci_exe),
+                n_loops=args.n_loops,
+            )
 
     metrics = compute_metrics(puzzles, eval_out)
 

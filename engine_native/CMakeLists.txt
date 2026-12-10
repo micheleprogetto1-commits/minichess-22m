@@ -1,6 +1,7 @@
 cmake_minimum_required(VERSION 3.24)
-project(minichess_uci LANGUAGES CXX)
+project(minichess_uci LANGUAGES C CXX)
 
+set(CMAKE_C_STANDARD 11)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
@@ -35,13 +36,21 @@ if(NOT EXISTS "${ORT_LIB_DIR}/onnxruntime.lib")
     message(FATAL_ERROR "onnxruntime.lib non trovato in ${ORT_LIB_DIR}")
 endif()
 
+# Nota: tbprobe.c include direttamente "tbchess.c"; manteniamo tbchess.c tracciato
+# nel target CMake come HEADER_FILE_ONLY e compiliamo tbprobe.c come C puro.
+set_source_files_properties(third_party/fathom/tbprobe.c PROPERTIES LANGUAGE C)
+set_source_files_properties(third_party/fathom/tbchess.c PROPERTIES LANGUAGE C HEADER_FILE_ONLY TRUE)
+
 add_executable(minichess_uci
     main.cpp
     chess.hpp
+    third_party/fathom/tbprobe.c
+    third_party/fathom/tbchess.c
 )
 
 target_include_directories(minichess_uci PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}"
+    "${CMAKE_CURRENT_SOURCE_DIR}/third_party/fathom"
     "${ORT_INCLUDE_DIR}"
 )
 
@@ -53,7 +62,7 @@ if(MSVC)
     target_compile_definitions(minichess_uci PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS)
     target_compile_options(minichess_uci PRIVATE
         /W3
-        /EHsc
+        $<$<COMPILE_LANGUAGE:CXX>:/EHsc>
         /utf-8
         $<$<CONFIG:Release>:/O2 /Oi /Ot /GL /arch:AVX2 /DNDEBUG /fp:fast>
     )

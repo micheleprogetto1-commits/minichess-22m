@@ -1,0 +1,3 @@
+Equal-Clock fastchess Gauntlet (tc=60+0.6, concurrency=1, Syzygy 5-piece, balanced EPD openings) — 22 completed games:
+  vs SF-3000-EqualClock: 5.5/12 (45.8%, +3 =5 -4)
+  vs SF-3150-EqualClock: 2.0/10 (20.0%, +0 =4 -6)

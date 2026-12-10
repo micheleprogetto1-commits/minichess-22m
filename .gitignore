@@ -5,14 +5,17 @@ __pycache__/
 *$py.class
 .inductor_cache/
 
-# Datasets & local Stockfish binary
+# Datasets, Syzygy tablebases & local Stockfish binary
 data_chess/
 data_chess_backup_12m/
 stockfish/
+syzygy_5/
+tools/
 
 # Model weights, checkpoints & optimizer states (hosted on Hugging Face)
 *.safetensors
 *.onnx
+*.plan
 *.pt
 runs/*/checkpoint*
 runs/*/optimizer*
@@ -29,6 +32,9 @@ engine_native/build/
 # Local game logs & scratch PGNs
 games_history/*.pgn
 games_played.pgn
+fastchess_equal_clock.log
+finalize_v2_5.py
+bench_trt_quick.py
 
 # Explicitly tracked assets, showcase PGNs, native sources & benchmark JSONs
 !showcase_pgn/
@@ -39,6 +45,8 @@ games_played.pgn
 !engine_native/CMakeLists.txt
 !engine_native/chess.hpp
 !engine_native/main.cpp
+!engine_native/third_party/
+!engine_native/third_party/**
 !runs/minichess_22m_r8_final/bench_elo_uci5000.json
 !runs/arena_report.json
 
